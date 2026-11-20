@@ -193,9 +193,9 @@ Agent 可以使用以下工具：
 
 **Web：**
 - `web_fetch` — 获取并提取 URL 文本内容
-- `web_search` — 通过 DDGS 按关键词搜索公网。常规安装即包含此工具，无需搜索 API 密钥。DDGS 自动选择搜索引擎，按排名返回标题、链接和摘要。例如，Agent 可用 `web_search(query="昇腾 HCCL EI0020", max_results=3)` 查找错误码文档，再用 `web_fetch` 阅读原文。`max_results` 默认 5，可设为 1–10。
+- `web_search` — 按关键词搜索公网，无需搜索 API 密钥。工具按配置顺序逐个尝试引擎，按排名返回标题、链接和摘要。例如，Agent 可用 `web_search(query="昇腾 HCCL EI0020", max_results=3)` 查找错误码文档，再用 `web_fetch` 阅读原文。`max_results` 默认 5，可设为 1–10。
 
-运行 Agent 的进程需要能访问外部搜索引擎。如果环境要求通过代理联网，可在启动 Agent 前设置 `DDGS_PROXY`。自动选择超时时，可以给同一条查询加上 `backend="yahoo"` 再试。自动模式可能尝试多个引擎，所以整次搜索耗时可能超过单次请求的超时设置。[搜索后端可选值](#网页搜索后端) · [DDGS 项目文档](https://github.com/deedy5/ddgs)
+可在执行搜索的机器上设置 `DDGS_PROXY`，让所有引擎使用指定代理。未配置时，Bing 使用 Requests 的标准代理环境变量，包括 `HTTPS_PROXY` 和 `NO_PROXY`。[搜索后端可选值](#网页搜索后端)
 
 ### Guards（守卫）
 
@@ -480,8 +480,9 @@ max_output_tokens: 8192                    # 每次 LLM 响应的最大 token �
 # Shell
 shell_remind_interval: 60                  # 长时间运行的 shell 命令提醒间隔（秒）
 
-# 网页搜索（DDGS）
-web_search_backend: auto                   # 填 auto 或下表中的一个引擎名称
+# 网页搜索
+web_search_backend: [yahoo, bing, brave, mojeek, duckduckgo]  # 每次尝试一个引擎，按列表顺序搜索
+web_search_retries: 1                      # 首轮之后的额外轮数，可填 0、1 或 2
 web_search_timeout: 5                      # 单次上游请求的超时秒数，填正整数
 
 # 会话与技能
@@ -495,21 +496,25 @@ shell_env:                                 # shell 命令的环境变量
   NCCL_DEBUG: INFO
 ```
 
-修改搜索设置后，在 Agent 中输入 `/reload config`，下一次搜索就会使用新值。完整的 `AgentConfig` 数据类参见 `flagscale_agent/react/config.py`。
+如果搜索在 Agent 本机执行，修改配置后输入 `/reload config` 即可生效。完整的 `AgentConfig` 数据类参见 `flagscale_agent/react/config.py`。
 
 #### 网页搜索后端
 
-`web_search_backend` 默认是 `auto`，由 DDGS 自动选择引擎。要固定后端，请按所用版本从下表选一个小写名称。单次调用 `web_search` 时，参数 `backend` 也接受相同的值。
+默认依次尝试 Yahoo、Bing、Brave、Mojeek、DuckDuckGo。工具直接向 Bing 发送 HTTPS 请求，使用 `mkt=en-US` 搜索原始查询词，从 RSS 中读取标题、原站链接和摘要。其他引擎通过 DDGS 调用，默认顺序会跳过当前 DDGS 版本未启用的引擎。旧配置 `web_search_backend: auto` 也使用这个顺序。要只按顺序尝试 Yahoo 和 Bing，可设置 `web_search_backend: [yahoo, bing]`。要只使用 Bing，可设置 `web_search_backend: bing`。
 
-| Python | DDGS 版本 | 可选的文本搜索引擎 |
+某个引擎超时或没有返回可用链接时，工具会换下一家。只要某家返回可用链接，工具就直接返回结果。一整轮都失败后，工具按相同顺序再试，额外轮数由 `web_search_retries` 控制。默认值 `1` 表示总共最多两轮。明确返回限流的引擎会在本次搜索的剩余轮次中跳过。一次搜索的总耗时可能超过 `web_search_timeout`。
+
+单次调用 `web_search` 时，省略 `backend` 即使用配置中的顺序。旧写法 `backend="auto"` 同样沿用配置。显式传入某个引擎名时，本次搜索及其重试都只使用该引擎。
+
+| Python | DDGS 版本 | `web_search_backend` 可选的引擎名称 |
 | --- | --- | --- |
-| 3.10 及以上 | 9.16.1 | `brave`、`duckduckgo`、`grokipedia`、`mojeek`、`startpage`、`wikipedia`、`yahoo` |
+| 3.10 及以上 | 9.16.1 | `bing`、`brave`、`duckduckgo`、`grokipedia`、`mojeek`、`startpage`、`wikipedia`、`yahoo` |
 | 3.9 | 9.8.0（固定版本） | `bing`、`brave`、`duckduckgo`、`mojeek`、`mullvad_brave`、`mullvad_google`、`wikipedia`、`yahoo`、`yandex` |
 
-Python 3.10 及以上环境升级 DDGS 9.x 后，选项可能变化。在运行 Agent 的 Python 环境中执行以下命令，即可列出当前可填写的全部值。
+在 Python 3.10 及以上环境中，升级 DDGS 9.x 可能改变 DDGS 提供的引擎。在实际执行搜索的 Python 环境中运行以下命令，即可列出全部可选后端。[DDGS 项目文档](https://github.com/deedy5/ddgs)
 
 ```bash
-python -c 'from ddgs.engines import ENGINES; print("auto", *sorted(ENGINES["text"]), sep=", ")'
+python -c 'from ddgs.engines import ENGINES; print(", ".join(sorted({"bing"}.union(ENGINES["text"]))))'
 ```
 
 #### 容器通过工作站搜索
@@ -528,7 +533,7 @@ python -m flagscale_agent.search_relay serve --ssh-host "$NODE0" --container "$C
 
 这条普通 SSH 连接可供同一容器用户的多个 Agent 会话复用。可以先启动 Agent，再连接工作站；搜索会在下一次调用时使用连接。在工作站按 Ctrl-C 可停止服务，重新执行命令即可恢复。省略 `--search-via-local` 时，普通容器会话在容器内搜索。
 
-搜索服务启动时读取工作站的 `web_search_backend`、`web_search_timeout` 和 `DDGS_PROXY`。单次搜索可用 `backend` 指定引擎。`web_fetch`、模型 API 和训练继续使用原有网络。
+搜索服务启动时读取工作站的 `web_search_backend`、`web_search_retries`、`web_search_timeout` 和环境变量 `DDGS_PROXY`。更新工作站的搜索代码或配置后，重新运行工作站的 `serve` 命令，容器中已启动的 Agent 在下次搜索时即可使用新策略。`web_fetch`、模型 API 和训练继续使用原有网络。
 
 ### 提供商特定模型
 

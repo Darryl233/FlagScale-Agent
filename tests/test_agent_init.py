@@ -158,7 +158,7 @@ def test_agent_construction_smoke(tmp_path, monkeypatch, search_key):
             assert search_key not in str(schemas)
 
     client = Mock()
-    client.text.return_value = []
+    client.text.return_value = [{"href": "https://example.org/flagscale"}]
     monkeypatch.setattr(ddgs, "DDGS", Mock(return_value=client))
     agent.tool_registry.execute("web_search", query="FlagScale")
     client.text.assert_called_once_with("FlagScale", max_results=5, backend="yahoo")

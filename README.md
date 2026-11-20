@@ -200,9 +200,9 @@ The agent has access to these tools:
 
 **Web:**
 - `web_fetch` — Fetch and extract text from URLs
-- `web_search` — Search the public web by keyword with DDGS. The standard installation includes it, and search works without an API key. DDGS selects search engines automatically and returns ranked titles, URLs, and snippets. For example, `web_search(query="Ascend HCCL EI0020", max_results=3)` finds sources for an error code. Use `web_fetch` to read one. `max_results` defaults to 5 and accepts 1–10.
+- `web_search` — Search the public web by keyword without an API key. The tool tries engines in the configured order and returns ranked titles, URLs, and snippets. For example, `web_search(query="Ascend HCCL EI0020", max_results=3)` finds sources for an error code. Use `web_fetch` to read one. `max_results` defaults to 5 and accepts 1–10.
 
-The agent process needs network access to the search engines. If your environment requires a proxy, set `DDGS_PROXY` before starting the agent. When automatic selection times out, try the same query with `backend="yahoo"`. Automatic selection can try several engines, so a search may take longer than the per-request timeout. [Supported search backends](#web-search-backends) · [DDGS documentation](https://github.com/deedy5/ddgs)
+Set `DDGS_PROXY` on the machine that runs the search to route all engines through a proxy. When it is unset, Bing uses the standard Requests proxy environment, including `HTTPS_PROXY` and `NO_PROXY`. [Supported search backends](#web-search-backends)
 
 ### Guards
 
@@ -487,8 +487,9 @@ max_output_tokens: 8192                    # Max tokens per LLM response
 # Shell
 shell_remind_interval: 60                  # Seconds between long-running shell command reminders
 
-# Web Search (DDGS)
-web_search_backend: auto                   # auto or one engine from the table below
+# Web Search
+web_search_backend: [yahoo, bing, brave, mojeek, duckduckgo]  # Try one engine at a time, in order
+web_search_retries: 1                      # Additional rounds after the first (0–2)
 web_search_timeout: 5                      # Positive integer in seconds per upstream request
 
 # Session & Skills
@@ -502,21 +503,25 @@ shell_env:                                 # Environment variables for shell com
   NCCL_DEBUG: INFO
 ```
 
-After editing the search settings, enter `/reload config` in the agent to use them on the next search. See `flagscale_agent/react/config.py` for the full `AgentConfig` dataclass.
+For searches that run inside the agent, enter `/reload config` after editing the settings. See `flagscale_agent/react/config.py` for the full `AgentConfig` dataclass.
 
 #### Web search backends
 
-Set `web_search_backend` to `auto` (default) to let DDGS select engines, or enter one lowercase engine name from the row for your version. The same values work with the `backend` argument on an individual `web_search` call.
+By default, FlagScale-Agent tries Yahoo, Bing, Brave, Mojeek, then DuckDuckGo. It sends the original query directly to Bing over HTTPS with `mkt=en-US` and reads titles, source URLs, and snippets from Bing's RSS feed. Other engines use DDGS, and the default order skips any that DDGS has disabled. Existing configurations with `web_search_backend: auto` use this same order. To use only Yahoo and Bing in that order, set `web_search_backend: [yahoo, bing]`. To search only Bing, set `web_search_backend: bing`.
 
-| Python | DDGS version | Enabled text search engines |
+An engine that times out or returns no usable links gives way to the next engine. The first response with a usable link ends the search. If the whole round fails, `web_search_retries` controls how many additional rounds to try in the same order. The default of `1` allows two rounds total. An engine that explicitly reports rate limiting is skipped for the rest of that search. The total search time can exceed `web_search_timeout`.
+
+On individual tool calls, omit `backend` to use the configured order. The legacy argument `backend="auto"` also uses the configuration. Passing one engine name restricts that call and its retries to that engine.
+
+| Python | DDGS version | Supported `web_search_backend` names |
 | --- | --- | --- |
-| 3.10+ | 9.16.1 | `brave`, `duckduckgo`, `grokipedia`, `mojeek`, `startpage`, `wikipedia`, `yahoo` |
+| 3.10+ | 9.16.1 | `bing`, `brave`, `duckduckgo`, `grokipedia`, `mojeek`, `startpage`, `wikipedia`, `yahoo` |
 | 3.9 | 9.8.0 (pinned) | `bing`, `brave`, `duckduckgo`, `mojeek`, `mullvad_brave`, `mullvad_google`, `wikipedia`, `yahoo`, `yandex` |
 
-On Python 3.10+, upgrades within DDGS 9.x can change this list. Run this command in the agent's Python environment to print the exact values it accepts.
+On Python 3.10+, upgrades within DDGS 9.x can change the available DDGS engines. Run the following command in the Python environment that executes the search to list all available backends. [DDGS documentation](https://github.com/deedy5/ddgs)
 
 ```bash
-python -c 'from ddgs.engines import ENGINES; print("auto", *sorted(ENGINES["text"]), sep=", ")'
+python -c 'from ddgs.engines import ENGINES; print(", ".join(sorted({"bing"}.union(ENGINES["text"]))))'
 ```
 
 #### Search from the workstation
@@ -535,7 +540,7 @@ python -m flagscale_agent.search_relay serve --ssh-host "$NODE0" --container "$C
 
 One ordinary SSH connection can serve multiple agent sessions under the same container user. The agent can start before the workstation connects and will use the connection on the next search. Press Ctrl-C on the workstation to stop the service. Run the command again to reconnect. An ordinary container session started without the flag searches inside the container.
 
-The service reads the workstation's `web_search_backend`, `web_search_timeout`, and `DDGS_PROXY` at startup. A call can still specify its own `backend`. The model API, training, and `web_fetch` use their existing network settings.
+The service reads `web_search_backend`, `web_search_retries`, `web_search_timeout`, and the `DDGS_PROXY` environment variable on the workstation at startup. After updating the workstation's search code or settings, restart the `serve` command. Running container agents use the new policy on their next search. The model API, training, and `web_fetch` use their existing network settings.
 
 ### Provider-Specific Models
 

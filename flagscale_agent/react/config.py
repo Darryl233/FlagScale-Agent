@@ -18,7 +18,7 @@ import os
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import yaml
 
@@ -93,8 +93,9 @@ class AgentConfig:
     show_guard_advisory: bool = False  # display soft guard advisory injects (🛡); False (default) hides them; escalate (⚠️) verdicts are ALWAYS shown. Set True or FLAGSCALE_AGENT_SHOW_GUARD_ADVISORY=1 to show
     show_guard_block: bool = False  # display guard BLOCK echoes (🚫); False (default) hides them from the terminal, since a block is overridable and its echo is noise for a human reader. The block still reaches the model and still prevents the tool call. Set True or FLAGSCALE_AGENT_SHOW_GUARD_BLOCK=1 to show. Escalate (⚠️) is never hideable
     _config_path: Optional[str] = field(default=None, repr=False)
-    web_search_backend: str = "auto"
-    web_search_timeout: int = 5  # seconds per DDGS network request
+    web_search_backend: Optional[Union[str, List[str]]] = None  # engine name or ordered fallback list
+    web_search_timeout: int = 5  # seconds per upstream search request
+    web_search_retries: int = 1  # extra passes through the backend list
 
     def __post_init__(self):
         if self.model is None:

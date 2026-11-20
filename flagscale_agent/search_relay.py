@@ -126,7 +126,7 @@ def request_search(path: str, query: str, max_results: int, backend: str | None 
             client.settimeout(5)
             client.connect(path)
             client.sendall(request)
-            # The workstation applies its configured DDGS timeout. A lost relay closes this socket.
+            # The workstation applies the upstream search timeout. A lost relay closes this socket.
             client.settimeout(None)
             with client.makefile("rb") as reader:
                 result = json.loads(_read(reader))
