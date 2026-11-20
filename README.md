@@ -519,6 +519,24 @@ On Python 3.10+, upgrades within DDGS 9.x can change this list. Run this command
 python -c 'from ddgs.engines import ENGINES; print("auto", *sorted(ENGINES["text"]), sep=", ")'
 ```
 
+#### Search from the workstation
+
+Start the agent yourself inside the training container to run its keyword searches on the workstation.
+
+```bash
+flagscale-agent --search-via-local
+```
+
+**First-time setup** requires a second terminal on the workstation. Set `NODE0` to the Docker host's SSH address or alias and `CONTAINER` to the running container's name. Install a version of FlagScale-Agent that supports this feature on both machines. Keep the following command running while you need search.
+
+```bash
+python -m flagscale_agent.search_relay serve --ssh-host "$NODE0" --container "$CONTAINER"
+```
+
+One ordinary SSH connection can serve multiple agent sessions under the same container user. The agent can start before the workstation connects and will use the connection on the next search. Press Ctrl-C on the workstation to stop the service. Run the command again to reconnect. An ordinary container session started without the flag searches inside the container.
+
+The service reads the workstation's `web_search_backend`, `web_search_timeout`, and `DDGS_PROXY` at startup. A call can still specify its own `backend`. The model API, training, and `web_fetch` use their existing network settings.
+
 ### Provider-Specific Models
 
 **Anthropic:**

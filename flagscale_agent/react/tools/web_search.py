@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import json
+import os
 from urllib.parse import urlsplit
 
 from flagscale_agent.react.config import AgentConfig
 from flagscale_agent.react.tools.base import Tool
+from flagscale_agent.search_relay import SEARCH_SOCKET_ENV, request_search
 
 
 class WebSearchTool(Tool):
@@ -50,10 +52,23 @@ class WebSearchTool(Tool):
         self._config = config if config is not None else AgentConfig()
 
     def execute(self, query: str, max_results: int = 5, backend: str | None = None) -> str:
+        return self._search(query, max_results, backend, os.environ.get(SEARCH_SOCKET_ENV))
+
+    def execute_native(self, query: str, max_results: int = 5, backend: str | None = None) -> str:
+        """Run DDGS on this machine, including when serving a workstation search request."""
+        return self._search(query, max_results, backend, None)
+
+    def _search(
+        self, query: str, max_results: int, backend: str | None, socket_path: str | None
+    ) -> str:
         if not isinstance(query, str) or not query.strip():
             return "ERROR: web_search requires a non-empty query."
         if type(max_results) is not int or not 1 <= max_results <= 10:
             return "ERROR: max_results must be an integer between 1 and 10."
+        query = query.strip()
+        if socket_path:
+            return request_search(socket_path, query, max_results, backend)
+
         timeout = self._config.web_search_timeout
         if type(timeout) is not int or timeout <= 0:
             return "ERROR: web_search_timeout must be a positive integer in seconds."
@@ -73,9 +88,7 @@ class WebSearchTool(Tool):
             return f"ERROR: Choose one enabled search backend: auto, {', '.join(sorted(enabled))}."
 
         try:
-            hits = DDGS(timeout=timeout).text(
-                query.strip(), max_results=max_results, backend=backend
-            )
+            hits = DDGS(timeout=timeout).text(query, max_results=max_results, backend=backend)
         except TimeoutException:
             hint = "Check connectivity to the search engines."
             if backend != "auto":

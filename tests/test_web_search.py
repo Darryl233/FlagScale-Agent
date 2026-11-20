@@ -10,13 +10,55 @@ from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
 from flagscale_agent.react.config import AgentConfig
 from flagscale_agent.react.tools.web_search import WebSearchTool
+from flagscale_agent.search_relay import SEARCH_SOCKET_ENV
 
 
 @pytest.fixture
 def search(monkeypatch):
+    monkeypatch.delenv(SEARCH_SOCKET_ENV, raising=False)
     client = Mock()
     monkeypatch.setattr(ddgs, "DDGS", Mock(return_value=client))
     return client.text
+
+
+@pytest.fixture
+def workstation(monkeypatch, search):
+    monkeypatch.setenv(SEARCH_SOCKET_ENV, "/tmp/search-test.sock")
+    relay = Mock()
+    monkeypatch.setattr("flagscale_agent.react.tools.web_search.request_search", relay)
+    return relay
+
+
+@pytest.mark.parametrize("override", [None, "bing"])
+def test_workstation_selects_backend_and_returns_tool_output(search, workstation, override):
+    tool = WebSearchTool(AgentConfig(web_search_backend="yahoo"))
+    workstation.return_value = '{"results": []}'
+    assert tool.execute("  HCCL  ", max_results=3, backend=override) == workstation.return_value
+    workstation.assert_called_once_with("/tmp/search-test.sock", "HCCL", 3, override)
+    search.assert_not_called()
+
+
+def test_workstation_failure_does_not_retry_on_container(search, workstation):
+    workstation.return_value = "ERROR: workstation search disconnected."
+    assert WebSearchTool().execute("HCCL") == workstation.return_value
+    search.assert_not_called()
+
+
+def test_workstation_responder_uses_native_search_even_with_socket(search, workstation):
+    tool = WebSearchTool(AgentConfig(web_search_backend="yahoo", web_search_timeout=9))
+    search.return_value = []
+    assert json.loads(tool.execute_native(" HCCL ", max_results=2)) == {"results": []}
+    search.assert_called_once_with("HCCL", max_results=2, backend="yahoo")
+    assert ddgs.DDGS.call_args.kwargs["timeout"] == 9
+    workstation.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["execute", "execute_native"])
+@pytest.mark.parametrize("query, limit", [(" ", 1), ("HCCL", True)])
+def test_both_search_routes_reject_invalid_requests(search, workstation, method, query, limit):
+    assert getattr(WebSearchTool(), method)(query, limit).startswith("ERROR:")
+    workstation.assert_not_called()
+    search.assert_not_called()
 
 
 def test_returns_ranked_sources_and_uses_ddgs_text(search):

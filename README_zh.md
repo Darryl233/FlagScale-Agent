@@ -512,6 +512,24 @@ Python 3.10 及以上环境升级 DDGS 9.x 后，选项可能变化。在运行 
 python -c 'from ddgs.engines import ENGINES; print("auto", *sorted(ENGINES["text"]), sep=", ")'
 ```
 
+#### 容器通过工作站搜索
+
+进入训练容器后，可以自己启动 Agent，让 `web_search` 使用工作站的网络。
+
+```bash
+flagscale-agent --search-via-local
+```
+
+**首次连接**需要在工作站另一个终端运行以下命令，并在需要搜索期间保持运行。将 `NODE0` 设为 SSH 可访问的宿主机地址或别名，`CONTAINER` 设为容器名。工作站和容器都需要安装支持此功能的 FlagScale-Agent。
+
+```bash
+python -m flagscale_agent.search_relay serve --ssh-host "$NODE0" --container "$CONTAINER"
+```
+
+这条普通 SSH 连接可供同一容器用户的多个 Agent 会话复用。可以先启动 Agent，再连接工作站；搜索会在下一次调用时使用连接。在工作站按 Ctrl-C 可停止服务，重新执行命令即可恢复。省略 `--search-via-local` 时，普通容器会话在容器内搜索。
+
+搜索服务启动时读取工作站的 `web_search_backend`、`web_search_timeout` 和 `DDGS_PROXY`。单次搜索可用 `backend` 指定引擎。`web_fetch`、模型 API 和训练继续使用原有网络。
+
 ### 提供商特定模型
 
 **Anthropic：**

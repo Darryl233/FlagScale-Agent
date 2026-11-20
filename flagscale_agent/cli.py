@@ -30,6 +30,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -52,6 +53,7 @@ def main(
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Model name (default: provider's default)"),
     base_url: Optional[str] = typer.Option(None, "--base-url", "-b", help="API base URL (for proxies/gateways)"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="Agent config YAML path"),
+    search_via_local: bool = typer.Option(False, "--search-via-local", help="Run web_search through this container's workstation search connection."),
     auto_resume: Optional[str] = typer.Option(None, "--auto-resume", help="Auto-resume session ID (internal use by /reload)"),
     query: Optional[str] = typer.Argument(None, help="Single-shot query (non-interactive mode)"),
     max_output_tokens: int = typer.Option(8192, "--max-output-tokens", help="Max output tokens per response"),
@@ -71,6 +73,27 @@ def main(
     # Skip if a subcommand was invoked
     if ctx.invoked_subcommand is not None:
         return
+
+    if search_via_local:
+        from flagscale_agent.search_relay import (
+            SEARCH_SOCKET_ENV,
+            default_search_socket,
+            search_socket_available,
+        )
+
+        socket_path = os.environ.get(SEARCH_SOCKET_ENV)
+        if not socket_path:
+            socket_path = default_search_socket()
+            os.environ[SEARCH_SOCKET_ENV] = socket_path
+            ctx.call_on_close(lambda: os.environ.pop(SEARCH_SOCKET_ENV, None))
+        if search_socket_available(socket_path):
+            typer.echo("web_search: connected to workstation.", err=True)
+        else:
+            typer.echo(
+                "web_search: workstation offline. To enable searches from this session, run on the workstation:\n"
+                "  python -m flagscale_agent.search_relay serve --ssh-host HOST --container NAME",
+                err=True,
+            )
 
     from flagscale_agent.react.config import AgentConfig
     from flagscale_agent.react.agent import WorkerAgent
