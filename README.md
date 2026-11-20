@@ -200,7 +200,9 @@ The agent has access to these tools:
 
 **Web:**
 - `web_fetch` — Fetch and extract text from URLs
-- `web_search` — Search for current information
+- `web_search` — Search the public web by keyword with DDGS. The standard installation includes it, and search works without an API key. DDGS selects search engines automatically and returns ranked titles, URLs, and snippets. For example, `web_search(query="Ascend HCCL EI0020", max_results=3)` finds sources for an error code. Use `web_fetch` to read one. `max_results` defaults to 5 and accepts 1–10.
+
+The agent process needs network access to the search engines. If your environment requires a proxy, set `DDGS_PROXY` before starting the agent. [DDGS documentation](https://github.com/deedy5/ddgs)
 
 ### Guards
 

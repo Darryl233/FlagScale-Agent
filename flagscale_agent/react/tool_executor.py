@@ -96,6 +96,8 @@ def tool_display_summary(tool_name: str, arguments: dict) -> str:
     if tool_name == "web_fetch":
         url = arguments.get("url", "")
         return url
+    if tool_name == "web_search":
+        return str(arguments.get("query", ""))[:160]
     if tool_name == "load_skill":
         return arguments.get("name", "")
     if tool_name == "memory_write":

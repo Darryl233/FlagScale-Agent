@@ -128,7 +128,7 @@ _NETWORK_PROBE_TOKENS = (
 # a gate whose actual intent (retrieve what you do not already hold) memory
 # access satisfies directly.
 _RESEARCH_TOOLS = frozenset((
-    "load_knowledge", "load_skill", "web_fetch",
+    "load_knowledge", "load_skill", "web_fetch", "web_search",
     "memory_read", "recall_search",
 ))
 
@@ -378,7 +378,8 @@ _RESEARCH_BLOCK_MESSAGE = (
     "First NAME this task's PROBLEM CLASS in one phrase, then research the "
     "standard technique before writing more code:\n"
     "  • web_fetch() — EXTERNAL domains (any field where your prior knowledge may "
-    "not reflect the current standard method).\n"
+    "not reflect the current standard method). If web_search is available, "
+    "use it to find a source by keyword.\n"
     "  • load_knowledge() / load_skill() — INTERNAL domains.\n"
     "  • memory_read() / recall_search() — consult durable cross-session facts "
     "or recover earlier session evidence (an information-gain act in its own "

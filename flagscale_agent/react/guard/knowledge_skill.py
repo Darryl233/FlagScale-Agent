@@ -61,7 +61,7 @@ class KnowledgeSkillGuard(Guard):
     BLOCK_THRESHOLD = 80
 
     _KNOWLEDGE_TOOLS = frozenset((
-        "load_knowledge", "load_skill", "web_fetch",
+        "load_knowledge", "load_skill", "web_fetch", "web_search",
     ))
 
     # Tools that don't count toward threshold (meta-operations)
@@ -244,6 +244,9 @@ class KnowledgeSkillGuard(Guard):
         # knowledge acquisition (web_fetch / load_knowledge / load_skill), inject a
         # gentle nudge to self-check whether the retrieval produced NEW information
         # the agent did not already know. Advisory (inject), not a block.
+        # Search discovers sources. Apply the retrieval reminder when web_fetch reads one.
+        if ctx.tool_name == "web_search":
+            return None
         if ctx.tool_name in self._KNOWLEDGE_TOOLS and ctx.tool_result:
             result_str = str(ctx.tool_result)
             is_error = "[WEB_FETCH_NETWORK_ERROR]" in result_str.upper()

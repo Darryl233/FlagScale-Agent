@@ -65,6 +65,7 @@ from flagscale_agent.react.tools.read_task_statement import TaskStatementReaders
 from flagscale_agent.react.tools.shell import ShellTool, ShellJobsTool
 from flagscale_agent.react.tools.write_file import WriteFileTool
 from flagscale_agent.react.tools.web_fetch import WebFetchTool
+from flagscale_agent.react.tools.web_search import WebSearchTool
 # find_log removed - merged into monitor
 
 from flagscale_agent.react.memory import Memory
@@ -776,6 +777,7 @@ class WorkerAgent:
         
         # Web and infrastructure tools
         self.tool_registry.register(WebFetchTool(proxies=self._build_proxies()))
+        self.tool_registry.register(WebSearchTool())
         self.tool_registry.register(FlagScaleTrainMonitorTool(classify_fn=self._judge_confirm))
         self.tool_registry.register(InspectCheckpointTool())
         

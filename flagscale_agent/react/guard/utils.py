@@ -25,7 +25,7 @@ import shlex
 READ_ONLY_TOOLS = frozenset({
     "read_file", "memory_read", "memory_list", "recall",
     "load_skill", "load_knowledge", "plan_status",
-    "inspect_checkpoint", "web_fetch", "flagscale_train_monitor",
+    "inspect_checkpoint", "web_fetch", "web_search", "flagscale_train_monitor",
 })
 
 

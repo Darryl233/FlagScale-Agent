@@ -193,7 +193,9 @@ Agent 可以使用以下工具：
 
 **Web：**
 - `web_fetch` — 获取并提取 URL 文本内容
-- `web_search` — 搜索当前信息
+- `web_search` — 通过 DDGS 按关键词搜索公网。常规安装即包含此工具，无需搜索 API 密钥。DDGS 自动选择搜索引擎，按排名返回标题、链接和摘要。例如，Agent 可用 `web_search(query="昇腾 HCCL EI0020", max_results=3)` 查找错误码文档，再用 `web_fetch` 阅读原文。`max_results` 默认 5，可设为 1–10。
+
+运行 Agent 的进程需要能访问外部搜索引擎。如果环境要求通过代理联网，可在启动 Agent 前设置 `DDGS_PROXY`。[DDGS 项目文档](https://github.com/deedy5/ddgs)
 
 ### Guards（守卫）
 

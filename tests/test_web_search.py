@@ -1,0 +1,70 @@
+"""Exercise DDGS-backed searches without querying external engines."""
+
+import json
+from unittest.mock import Mock
+
+import ddgs
+import pytest
+from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
+
+from flagscale_agent.react.tools.web_search import WebSearchTool
+
+
+@pytest.fixture
+def search(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(ddgs, "DDGS", Mock(return_value=client))
+    return client.text
+
+
+def test_returns_ranked_sources_and_uses_ddgs_text(search):
+    search.return_value = [
+        {"title": "文档", "href": "https://example.org/doc", "body": "原文摘要"},
+        {"title": "duplicate", "href": "https://example.org/doc"},
+        {"href": "file:///tmp/unusable"},
+        {"href": "https://example.org/other", "body": "x" * 2000},
+        {"href": "https://example.org/third"},
+    ]
+    output = WebSearchTool().execute(query="  HCCL 错误  ", max_results=2)
+    search.assert_called_once_with("HCCL 错误", max_results=2)
+    results = json.loads(output)["results"]
+    assert [r["url"] for r in results] == ["https://example.org/doc", "https://example.org/other"]
+    assert results[0] == {"title": "文档", "url": "https://example.org/doc", "snippet": "原文摘要"}
+    assert 0 < len(results[1]["snippet"]) < 2000
+
+
+@pytest.mark.parametrize(
+    "args", [{"query": " "}, {"query": "a", "max_results": 11}, {"query": "a", "max_results": True}]
+)
+def test_invalid_arguments_do_not_query_search_engines(search, args):
+    assert WebSearchTool().execute(**args).startswith("ERROR:")
+    search.assert_not_called()
+
+
+def test_empty_results_and_default_limit(search):
+    search.return_value = []
+    output = WebSearchTool().execute("test query")
+    search.assert_called_once_with("test query", max_results=5)
+    assert json.loads(output) == {"results": []}
+
+
+@pytest.mark.parametrize("hits", [None, [{"href": "ftp://example.org"}]])
+def test_malformed_provider_results_are_reported(search, hits):
+    search.return_value = hits
+    assert WebSearchTool().execute("test query").startswith("ERROR:")
+
+
+@pytest.mark.parametrize(
+    ("error", "hint"),
+    [
+        (DDGSException, "DDGS"),
+        (RatelimitException, "rate limit"),
+        (TimeoutException, "timed out"),
+    ],
+)
+def test_provider_failure_does_not_expose_request_details(search, error, hint):
+    search.side_effect = error("sensitive proxy or request information")
+    output = WebSearchTool().execute("test query")
+    assert output.startswith("ERROR:")
+    assert hint in output
+    assert "sensitive" not in output

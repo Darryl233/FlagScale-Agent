@@ -93,7 +93,8 @@ def test_plan_guard_no_shared_state():
     assert not hasattr(guard, 'set_shared_state')
 
 
-def test_agent_construction_smoke(tmp_path, monkeypatch):
+@pytest.mark.parametrize("search_key", [None, "test-tavily-key"])
+def test_agent_construction_smoke(tmp_path, monkeypatch, search_key):
     """Agent can be constructed with minimal config - catches __init__ order bugs.
     
     This test actually instantiates WorkerAgent, exercising the full __init__ path.
@@ -115,6 +116,10 @@ def test_agent_construction_smoke(tmp_path, monkeypatch):
     mock_task_plan = Mock(spec=TaskPlan)
     
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-12345")
+    if search_key:
+        monkeypatch.setenv("TAVILY_API_KEY", search_key)
+    else:
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     
     config = AgentConfig(
         session_dir=str(tmp_path / "test_session"),
@@ -140,6 +145,13 @@ def test_agent_construction_smoke(tmp_path, monkeypatch):
     
     # Verify context_manager has access to its dependencies
     assert agent.context_manager.history is agent.history
+    for fmt in ("openai", "anthropic"):
+        schemas = agent.tool_registry.to_schemas(fmt)
+        names = {s.get("function", s)["name"] for s in schemas}
+        assert "web_fetch" in names
+        assert "web_search" in names
+        if search_key:
+            assert search_key not in str(schemas)
 
 
 def test_startup_hints_surface_open_proposals(tmp_path, monkeypatch):
