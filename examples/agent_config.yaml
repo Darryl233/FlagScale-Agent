@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # FlagScale-Agent Configuration
-# Place this at ~/.flagscale/agent.yaml
+# Edit ~/.flagscale/agent.yaml or pass this file with flagscale-agent --config PATH.
 
 # ── LLM Provider ──
 provider: anthropic                        # anthropic | openai
@@ -26,6 +26,10 @@ max_iterations: 200                        # Max iterations per turn (thinking �
 max_continuations: 200                     # Max consecutive empty responses before stopping
 max_context_tokens: 0                      # Context window size (0 = auto-detect from model)
 max_output_tokens: 8192                    # Max tokens per LLM response
+
+# ── Web Search (DDGS) ──
+web_search_backend: auto                   # auto selects engines, or choose one such as yahoo or brave
+web_search_timeout: 5                      # Positive integer in seconds per upstream request
 
 # ── Network (optional) ──
 # shell_env:

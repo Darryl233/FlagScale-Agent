@@ -102,6 +102,9 @@ def test_agent_construction_smoke(tmp_path, monkeypatch, search_key):
     would only be caught at runtime, not in tests.
     """
     from unittest.mock import Mock
+
+    import ddgs
+
     from flagscale_agent.react.agent import WorkerAgent
     from flagscale_agent.react.config import AgentConfig
     from flagscale_agent.react.memory import Memory
@@ -126,6 +129,7 @@ def test_agent_construction_smoke(tmp_path, monkeypatch, search_key):
         api_key="test-key-12345",
         provider="anthropic",
         max_context_tokens=50000,
+        web_search_backend="yahoo",
     )
     
     # Actually instantiate the agent - this runs __init__ completely
@@ -152,6 +156,12 @@ def test_agent_construction_smoke(tmp_path, monkeypatch, search_key):
         assert "web_search" in names
         if search_key:
             assert search_key not in str(schemas)
+
+    client = Mock()
+    client.text.return_value = []
+    monkeypatch.setattr(ddgs, "DDGS", Mock(return_value=client))
+    agent.tool_registry.execute("web_search", query="FlagScale")
+    client.text.assert_called_once_with("FlagScale", max_results=5, backend="yahoo")
 
 
 def test_startup_hints_surface_open_proposals(tmp_path, monkeypatch):

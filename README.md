@@ -74,9 +74,9 @@ max_iterations: 200                        # Max iterations per turn
 max_continuations: 200                     # Max consecutive empty responses
 max_context_tokens: 0                      # Context window (0 = auto-detect)
 max_output_tokens: 8192                    # Max tokens per response
-
-# See examples/agent_config.yaml for full configuration options
 ```
+
+The [configuration template](examples/agent_config.yaml) includes web search settings. To use a different file, run `flagscale-agent --config PATH`.
 
 ### Your First Command
 
@@ -202,7 +202,7 @@ The agent has access to these tools:
 - `web_fetch` — Fetch and extract text from URLs
 - `web_search` — Search the public web by keyword with DDGS. The standard installation includes it, and search works without an API key. DDGS selects search engines automatically and returns ranked titles, URLs, and snippets. For example, `web_search(query="Ascend HCCL EI0020", max_results=3)` finds sources for an error code. Use `web_fetch` to read one. `max_results` defaults to 5 and accepts 1–10.
 
-The agent process needs network access to the search engines. If your environment requires a proxy, set `DDGS_PROXY` before starting the agent. [DDGS documentation](https://github.com/deedy5/ddgs)
+The agent process needs network access to the search engines. If your environment requires a proxy, set `DDGS_PROXY` before starting the agent. When automatic selection times out, try the same query with `backend="yahoo"`. Automatic selection can try several engines, so a search may take longer than the per-request timeout. [Supported search backends](#web-search-backends) · [DDGS documentation](https://github.com/deedy5/ddgs)
 
 ### Guards
 
@@ -487,6 +487,10 @@ max_output_tokens: 8192                    # Max tokens per LLM response
 # Shell
 shell_remind_interval: 60                  # Seconds between long-running shell command reminders
 
+# Web Search (DDGS)
+web_search_backend: auto                   # auto or one engine from the table below
+web_search_timeout: 5                      # Positive integer in seconds per upstream request
+
 # Session & Skills
 session_dir: ~/.flagscale/sessions         # Session storage directory
 skill_dirs:                                # Additional skill directories
@@ -498,7 +502,22 @@ shell_env:                                 # Environment variables for shell com
   NCCL_DEBUG: INFO
 ```
 
-See `flagscale_agent/react/config.py` for full `AgentConfig` dataclass.
+After editing the search settings, enter `/reload config` in the agent to use them on the next search. See `flagscale_agent/react/config.py` for the full `AgentConfig` dataclass.
+
+#### Web search backends
+
+Set `web_search_backend` to `auto` (default) to let DDGS select engines, or enter one lowercase engine name from the row for your version. The same values work with the `backend` argument on an individual `web_search` call.
+
+| Python | DDGS version | Enabled text search engines |
+| --- | --- | --- |
+| 3.10+ | 9.16.1 | `brave`, `duckduckgo`, `grokipedia`, `mojeek`, `startpage`, `wikipedia`, `yahoo` |
+| 3.9 | 9.8.0 (pinned) | `bing`, `brave`, `duckduckgo`, `mojeek`, `mullvad_brave`, `mullvad_google`, `wikipedia`, `yahoo`, `yandex` |
+
+On Python 3.10+, upgrades within DDGS 9.x can change this list. Run this command in the agent's Python environment to print the exact values it accepts.
+
+```bash
+python -c 'from ddgs.engines import ENGINES; print("auto", *sorted(ENGINES["text"]), sep=", ")'
+```
 
 ### Provider-Specific Models
 

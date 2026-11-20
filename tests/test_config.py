@@ -123,6 +123,15 @@ class TestAgentConfig:
         assert cfg.provider == "anthropic"
         assert cfg.model == "claude-test"
 
+    def test_reload_config_created_after_startup(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("FLAGSCALE_HOME", str(tmp_path))
+        cfg = AgentConfig.auto_load()
+        assert not cfg.reload()
+        (tmp_path / "agent.yaml").write_text("web_search_backend: yahoo\nweb_search_timeout: 10\n")
+        assert cfg.reload()
+        assert cfg.web_search_backend == "yahoo"
+        assert cfg.web_search_timeout == 10
+
     def test_skill_dirs_default(self):
         cfg = AgentConfig()
         assert len(cfg.skill_dirs) == 2  # builtin + ~/.flagscale/skills

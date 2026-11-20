@@ -777,7 +777,7 @@ class WorkerAgent:
         
         # Web and infrastructure tools
         self.tool_registry.register(WebFetchTool(proxies=self._build_proxies()))
-        self.tool_registry.register(WebSearchTool())
+        self.tool_registry.register(WebSearchTool(self.config))
         self.tool_registry.register(FlagScaleTrainMonitorTool(classify_fn=self._judge_confirm))
         self.tool_registry.register(InspectCheckpointTool())
         

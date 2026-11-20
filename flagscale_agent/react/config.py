@@ -93,6 +93,8 @@ class AgentConfig:
     show_guard_advisory: bool = False  # display soft guard advisory injects (🛡); False (default) hides them; escalate (⚠️) verdicts are ALWAYS shown. Set True or FLAGSCALE_AGENT_SHOW_GUARD_ADVISORY=1 to show
     show_guard_block: bool = False  # display guard BLOCK echoes (🚫); False (default) hides them from the terminal, since a block is overridable and its echo is noise for a human reader. The block still reaches the model and still prevents the tool call. Set True or FLAGSCALE_AGENT_SHOW_GUARD_BLOCK=1 to show. Escalate (⚠️) is never hideable
     _config_path: Optional[str] = field(default=None, repr=False)
+    web_search_backend: str = "auto"
+    web_search_timeout: int = 5  # seconds per DDGS network request
 
     def __post_init__(self):
         if self.model is None:
@@ -173,11 +175,9 @@ class AgentConfig:
         config_path = os.environ.get("FLAGSCALE_AGENT_CONFIG")
         if not config_path:
             from flagscale_agent.react.paths import get_config_path
-            candidate = get_config_path()
-            if os.path.isfile(candidate):
-                config_path = candidate
+            config_path = get_config_path()
 
-        if config_path and os.path.isfile(config_path):
+        if os.path.isfile(config_path):
             config = cls.from_yaml(config_path)
         else:
             config = cls()

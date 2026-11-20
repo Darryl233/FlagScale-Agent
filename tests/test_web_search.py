@@ -5,8 +5,10 @@ from unittest.mock import Mock
 
 import ddgs
 import pytest
+from ddgs.engines import ENGINES
 from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
+from flagscale_agent.react.config import AgentConfig
 from flagscale_agent.react.tools.web_search import WebSearchTool
 
 
@@ -26,7 +28,7 @@ def test_returns_ranked_sources_and_uses_ddgs_text(search):
         {"href": "https://example.org/third"},
     ]
     output = WebSearchTool().execute(query="  HCCL 错误  ", max_results=2)
-    search.assert_called_once_with("HCCL 错误", max_results=2)
+    search.assert_called_once_with("HCCL 错误", max_results=2, backend="auto")
     results = json.loads(output)["results"]
     assert [r["url"] for r in results] == ["https://example.org/doc", "https://example.org/other"]
     assert results[0] == {"title": "文档", "url": "https://example.org/doc", "snippet": "原文摘要"}
@@ -44,8 +46,46 @@ def test_invalid_arguments_do_not_query_search_engines(search, args):
 def test_empty_results_and_default_limit(search):
     search.return_value = []
     output = WebSearchTool().execute("test query")
-    search.assert_called_once_with("test query", max_results=5)
+    search.assert_called_once_with("test query", max_results=5, backend="auto")
+    assert ddgs.DDGS.call_args.kwargs["timeout"] == 5
     assert json.loads(output) == {"results": []}
+
+
+def test_config_reload_changes_search_backend_and_timeout(search, tmp_path):
+    config_path = tmp_path / "agent.yaml"
+    config_path.write_text("web_search_backend: auto\nweb_search_timeout: 5\n")
+    config = AgentConfig.from_yaml(str(config_path))
+    tool = WebSearchTool(config=config)
+    config_path.write_text("web_search_backend: yahoo\nweb_search_timeout: 10\n")
+    assert config.reload()
+    search.return_value = []
+    tool.execute("HCCL")
+    search.assert_called_once_with("HCCL", max_results=5, backend="yahoo")
+    assert ddgs.DDGS.call_args.kwargs["timeout"] == 10
+
+    tool.execute("HCCL", backend="auto")
+    assert search.call_args.kwargs["backend"] == "auto"
+    assert config.web_search_backend == "yahoo"
+
+
+def test_disabled_backend_cannot_silently_fall_back_to_auto(search, monkeypatch):
+    monkeypatch.delitem(ENGINES["text"], "yahoo")
+    assert WebSearchTool().execute("test query", backend="yahoo").startswith("ERROR:")
+    search.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"web_search_backend": "unknown-engine"},
+        {"web_search_timeout": 0},
+        {"web_search_timeout": True},
+    ],
+)
+def test_invalid_search_configuration_does_not_issue_request(search, settings):
+    tool = WebSearchTool(config=AgentConfig(**settings))
+    assert tool.execute("test query").startswith("ERROR:")
+    search.assert_not_called()
 
 
 @pytest.mark.parametrize("hits", [None, [{"href": "ftp://example.org"}]])
@@ -64,7 +104,12 @@ def test_malformed_provider_results_are_reported(search, hits):
 )
 def test_provider_failure_does_not_expose_request_details(search, error, hint):
     search.side_effect = error("sensitive proxy or request information")
-    output = WebSearchTool().execute("test query")
+    output = WebSearchTool(config=AgentConfig(web_search_timeout=8)).execute(
+        "test query", backend="yahoo"
+    )
     assert output.startswith("ERROR:")
     assert hint in output
     assert "sensitive" not in output
+    if error is TimeoutException:
+        assert "yahoo" in output
+        assert "8" in output

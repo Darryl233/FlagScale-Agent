@@ -67,9 +67,9 @@ max_iterations: 200                        # 每个 turn 的最大迭代次数
 max_continuations: 200                     # 最大连续空响应次数
 max_context_tokens: 0                      # 上下文窗口大小（0 = 自动检测）
 max_output_tokens: 8192                    # 单次响应最大 token 数
-
-# 完整配置选项参见 examples/agent_config.yaml
 ```
+
+[配置模板](examples/agent_config.yaml)包含网页搜索设置。要使用其他配置文件，可以运行 `flagscale-agent --config PATH`。
 
 ### 第一个命令
 
@@ -195,7 +195,7 @@ Agent 可以使用以下工具：
 - `web_fetch` — 获取并提取 URL 文本内容
 - `web_search` — 通过 DDGS 按关键词搜索公网。常规安装即包含此工具，无需搜索 API 密钥。DDGS 自动选择搜索引擎，按排名返回标题、链接和摘要。例如，Agent 可用 `web_search(query="昇腾 HCCL EI0020", max_results=3)` 查找错误码文档，再用 `web_fetch` 阅读原文。`max_results` 默认 5，可设为 1–10。
 
-运行 Agent 的进程需要能访问外部搜索引擎。如果环境要求通过代理联网，可在启动 Agent 前设置 `DDGS_PROXY`。[DDGS 项目文档](https://github.com/deedy5/ddgs)
+运行 Agent 的进程需要能访问外部搜索引擎。如果环境要求通过代理联网，可在启动 Agent 前设置 `DDGS_PROXY`。自动选择超时时，可以给同一条查询加上 `backend="yahoo"` 再试。自动模式可能尝试多个引擎，所以整次搜索耗时可能超过单次请求的超时设置。[搜索后端可选值](#网页搜索后端) · [DDGS 项目文档](https://github.com/deedy5/ddgs)
 
 ### Guards（守卫）
 
@@ -480,6 +480,10 @@ max_output_tokens: 8192                    # 每次 LLM 响应的最大 token �
 # Shell
 shell_remind_interval: 60                  # 长时间运行的 shell 命令提醒间隔（秒）
 
+# 网页搜索（DDGS）
+web_search_backend: auto                   # 填 auto 或下表中的一个引擎名称
+web_search_timeout: 5                      # 单次上游请求的超时秒数，填正整数
+
 # 会话与技能
 session_dir: ~/.flagscale/sessions         # 会话存储目录
 skill_dirs:                                # 额外的技能目录
@@ -491,7 +495,22 @@ shell_env:                                 # shell 命令的环境变量
   NCCL_DEBUG: INFO
 ```
 
-完整的 `AgentConfig` 数据类参见 `flagscale_agent/react/config.py`。
+修改搜索设置后，在 Agent 中输入 `/reload config`，下一次搜索就会使用新值。完整的 `AgentConfig` 数据类参见 `flagscale_agent/react/config.py`。
+
+#### 网页搜索后端
+
+`web_search_backend` 默认是 `auto`，由 DDGS 自动选择引擎。要固定后端，请按所用版本从下表选一个小写名称。单次调用 `web_search` 时，参数 `backend` 也接受相同的值。
+
+| Python | DDGS 版本 | 可选的文本搜索引擎 |
+| --- | --- | --- |
+| 3.10 及以上 | 9.16.1 | `brave`、`duckduckgo`、`grokipedia`、`mojeek`、`startpage`、`wikipedia`、`yahoo` |
+| 3.9 | 9.8.0（固定版本） | `bing`、`brave`、`duckduckgo`、`mojeek`、`mullvad_brave`、`mullvad_google`、`wikipedia`、`yahoo`、`yandex` |
+
+Python 3.10 及以上环境升级 DDGS 9.x 后，选项可能变化。在运行 Agent 的 Python 环境中执行以下命令，即可列出当前可填写的全部值。
+
+```bash
+python -c 'from ddgs.engines import ENGINES; print("auto", *sorted(ENGINES["text"]), sep=", ")'
+```
 
 ### 提供商特定模型
 
