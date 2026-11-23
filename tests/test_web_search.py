@@ -18,7 +18,7 @@ from flagscale_agent.search_relay import SEARCH_SOCKET_ENV
 
 SOURCE = [{"href": "https://example.org/doc"}]
 DDGS_ENGINES = ["yahoo", "brave", "mojeek", "duckduckgo"]
-ENGINE_ORDER = ["yahoo", "bing", "brave", "mojeek", "duckduckgo"]
+ENGINE_ORDER = ["yahoo", "brave", "mojeek", "duckduckgo", "bing"]
 
 
 def attempted_backends(search):
@@ -75,13 +75,13 @@ def test_workstation_failure_does_not_retry_on_container(search, workstation):
     search.assert_not_called()
 
 
-def test_workstation_falls_back_from_yahoo_to_bing(search, bing, workstation):
+def test_workstation_uses_bing_after_all_ddgs_backends_fail(search, bing, workstation):
     tool = WebSearchTool(AgentConfig(web_search_timeout=9))
     search.side_effect = TimeoutException()
     bing.return_value = SOURCE
     output = tool.execute_native(" HCCL ", max_results=2)
     assert json.loads(output)["results"][0]["url"] == SOURCE[0]["href"]
-    search.assert_called_once_with("HCCL", max_results=2, backend="yahoo")
+    assert search.call_args_list == [call("HCCL", max_results=2, backend=name) for name in DDGS_ENGINES]
     bing.assert_called_once_with("HCCL", 2, 9)
     assert ddgs.DDGS.call_args.kwargs["timeout"] == 9
     workstation.assert_not_called()
@@ -240,10 +240,10 @@ def test_retries_after_exhausting_all_engines_and_stops_at_first_usable_result(s
 
 def test_default_plan_skips_disabled_engines(search, bing, monkeypatch):
     monkeypatch.delitem(ENGINES["text"], "yahoo")
-    bing.return_value = SOURCE
+    search.return_value = SOURCE
     WebSearchTool().execute("HCCL")
-    bing.assert_called_once_with("HCCL", 5, 5)
-    search.assert_not_called()
+    search.assert_called_once_with("HCCL", max_results=5, backend="brave")
+    bing.assert_not_called()
 
 
 def test_exhausted_search_reports_failed_engine_alongside_empty_engine(search):

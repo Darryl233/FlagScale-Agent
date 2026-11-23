@@ -28,7 +28,7 @@ max_context_tokens: 0                      # Context window size (0 = auto-detec
 max_output_tokens: 8192                    # Max tokens per LLM response
 
 # ── Web Search ──
-web_search_backend: [yahoo, bing, brave, mojeek, duckduckgo]  # Ordered engines, or one name to pin
+web_search_backend: [yahoo, brave, mojeek, duckduckgo, bing]  # Ordered engines, or one name to pin
 web_search_retries: 1                      # Additional rounds after the first (0–2)
 web_search_timeout: 5                      # Positive integer in seconds per upstream request
 

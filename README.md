@@ -488,7 +488,7 @@ max_output_tokens: 8192                    # Max tokens per LLM response
 shell_remind_interval: 60                  # Seconds between long-running shell command reminders
 
 # Web Search
-web_search_backend: [yahoo, bing, brave, mojeek, duckduckgo]  # Try one engine at a time, in order
+web_search_backend: [yahoo, brave, mojeek, duckduckgo, bing]  # Try one engine at a time, in order
 web_search_retries: 1                      # Additional rounds after the first (0–2)
 web_search_timeout: 5                      # Positive integer in seconds per upstream request
 
@@ -507,7 +507,7 @@ For searches that run inside the agent, enter `/reload config` after editing the
 
 #### Web search backends
 
-By default, FlagScale-Agent tries Yahoo, Bing, Brave, Mojeek, then DuckDuckGo. It sends the original query directly to Bing over HTTPS with `mkt=en-US` and reads titles, source URLs, and snippets from Bing's RSS feed. Other engines use DDGS, and the default order skips any that DDGS has disabled. Existing configurations with `web_search_backend: auto` use this same order. To use only Yahoo and Bing in that order, set `web_search_backend: [yahoo, bing]`. To search only Bing, set `web_search_backend: bing`.
+By default, FlagScale-Agent tries Yahoo, Brave, Mojeek, DuckDuckGo, then Bing as the last fallback in each round. It sends the original query directly to Bing over HTTPS with `mkt=en-US` and reads titles, source URLs, and snippets from Bing's RSS feed. Other engines use DDGS, and the default order skips any that DDGS has disabled. Existing configurations with `web_search_backend: auto` use this same order. To use only Yahoo and Bing in that order, set `web_search_backend: [yahoo, bing]`. To search only Bing, set `web_search_backend: bing`.
 
 An engine that times out or returns no usable links gives way to the next engine. The first response with a usable link ends the search. If the whole round fails, `web_search_retries` controls how many additional rounds to try in the same order. The default of `1` allows two rounds total. An engine that explicitly reports rate limiting is skipped for the rest of that search. The total search time can exceed `web_search_timeout`.
 

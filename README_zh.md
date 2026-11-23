@@ -481,7 +481,7 @@ max_output_tokens: 8192                    # 每次 LLM 响应的最大 token �
 shell_remind_interval: 60                  # 长时间运行的 shell 命令提醒间隔（秒）
 
 # 网页搜索
-web_search_backend: [yahoo, bing, brave, mojeek, duckduckgo]  # 每次尝试一个引擎，按列表顺序搜索
+web_search_backend: [yahoo, brave, mojeek, duckduckgo, bing]  # 每次尝试一个引擎，按列表顺序搜索
 web_search_retries: 1                      # 首轮之后的额外轮数，可填 0、1 或 2
 web_search_timeout: 5                      # 单次上游请求的超时秒数，填正整数
 
@@ -500,7 +500,7 @@ shell_env:                                 # shell 命令的环境变量
 
 #### 网页搜索后端
 
-默认依次尝试 Yahoo、Bing、Brave、Mojeek、DuckDuckGo。工具直接向 Bing 发送 HTTPS 请求，使用 `mkt=en-US` 搜索原始查询词，从 RSS 中读取标题、原站链接和摘要。其他引擎通过 DDGS 调用，默认顺序会跳过当前 DDGS 版本未启用的引擎。旧配置 `web_search_backend: auto` 也使用这个顺序。要只按顺序尝试 Yahoo 和 Bing，可设置 `web_search_backend: [yahoo, bing]`。要只使用 Bing，可设置 `web_search_backend: bing`。
+默认依次尝试 Yahoo、Brave、Mojeek、DuckDuckGo，最后用 Bing 兜底。工具直接向 Bing 发送 HTTPS 请求，使用 `mkt=en-US` 搜索原始查询词，从 RSS 中读取标题、原站链接和摘要。其他引擎通过 DDGS 调用，默认顺序会跳过当前 DDGS 版本未启用的引擎。旧配置 `web_search_backend: auto` 也使用这个顺序。要只按顺序尝试 Yahoo 和 Bing，可设置 `web_search_backend: [yahoo, bing]`。要只使用 Bing，可设置 `web_search_backend: bing`。
 
 某个引擎超时或没有返回可用链接时，工具会换下一家。只要某家返回可用链接，工具就直接返回结果。一整轮都失败后，工具按相同顺序再试，额外轮数由 `web_search_retries` 控制。默认值 `1` 表示总共最多两轮。明确返回限流的引擎会在本次搜索的剩余轮次中跳过。一次搜索的总耗时可能超过 `web_search_timeout`。
 

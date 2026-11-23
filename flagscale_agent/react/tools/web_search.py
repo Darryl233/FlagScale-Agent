@@ -28,7 +28,7 @@ from flagscale_agent.react.config import AgentConfig
 from flagscale_agent.react.tools.base import Tool
 from flagscale_agent.search_relay import SEARCH_SOCKET_ENV, request_search
 
-_DEFAULT_BACKENDS = ("yahoo", "bing", "brave", "mojeek", "duckduckgo")
+_DEFAULT_BACKENDS = ("yahoo", "brave", "mojeek", "duckduckgo", "bing")
 _MAX_BING_FEED_BYTES = 1024 * 1024
 
 
