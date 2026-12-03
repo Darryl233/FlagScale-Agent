@@ -20,7 +20,7 @@ FlagScale-Agent 是一个专注于大规模分布式训练、推理和服务基�
 
 **为什么选择 FlagScale-Agent？**
 
-- **领域专业化** — 内置 23 个技能和 13 个知识域，涵盖 Megatron-LM、TransformerEngine、NCCL、FlashAttention 等
+- **领域专业化** — 内置 24 个技能和 13 个知识域，涵盖 Megatron-LM、TransformerEngine、NCCL、FlashAttention 等
 - **自主且安全** — 多层 Guard 系统（inject/block/escalate 机制）防止失控执行
 - **持久化智能** — 跨会话记忆系统（fact/pitfall/insight）积累发现和经验教训
 - **结构化执行** — 带验收标准和验证关卡的计划系统确保质量
@@ -116,6 +116,7 @@ Guard 系统有三种工作模式：
 - `train-model-porter` — 从 HuggingFace 移植模型到 Megatron-LM
 - `train-reproduce` — 从论文/代码库复现训练结果
 - `train-moe-perf` — 分析和优化 MoE 训练性能
+- `train-ascend-profiling` — 采集与分析 Ascend NPU profile、MFU、算子和各 rank 耗时
 
 **推理技能：**
 - `infer-env-setup` — 配置 vllm-plugin-FL 推理环境

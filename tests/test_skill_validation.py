@@ -49,6 +49,7 @@ EXPECTED_SKILLS = {
     "te-upstream-sync",
     "mg-fl-upstream-sync",
     "train-moe-perf",
+    "train-ascend-profiling",
 }
 
 REQUIRED_FRONTMATTER_FIELDS = {"name", "description"}
