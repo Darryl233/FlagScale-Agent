@@ -72,6 +72,14 @@ class GuardContext:
     # prior turn's trailing sentinel re-triggers them at every new turn's top.
     llm_responded: bool = False
 
+    # How many USER turns this session has run (1-based; the current turn's
+    # index). Distinct from `turn_count` above, which is the prompt builder's
+    # counter and also advances on intra-turn dashboard rebuilds — so it cannot
+    # distinguish "the user replied" from "the agent kept working". A gate that
+    # requires HUMAN input (e.g. approving a plan) needs exactly that
+    # distinction: it may only fire on a turn the human actually opened.
+    user_turn_count: int = 0
+
     # LLM classify function
     classify_fn: Any = None
 

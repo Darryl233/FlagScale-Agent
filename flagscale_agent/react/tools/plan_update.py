@@ -68,8 +68,8 @@ class PlanUpdateTool(Tool):
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["step_done", "step_doing", "step_skip", "add_steps", "update_acceptance", "add_forbidden", "predict", "settle", "complete", "abandon", "deactivate", "reactivate", "set_thinking"],
-                "description": "What to do: step_done/step_doing/step_skip (update a step), add_steps (insert new steps), update_acceptance (modify step acceptance criteria), complete/abandon (finish the plan), deactivate (pause current plan), reactivate (resume a paused plan by id), set_thinking (rewrite the plan-level problem model — pass the new model in the 'thinking' field).",
+                "enum": ["step_done", "step_doing", "step_skip", "add_steps", "update_acceptance", "add_forbidden", "predict", "settle", "complete", "abandon", "deactivate", "reactivate", "set_thinking", "approve"],
+                "description": "What to do: step_done/step_doing/step_skip (update a step), add_steps (insert new steps), update_acceptance (modify step acceptance criteria), complete/abandon (finish the plan), deactivate (pause current plan), reactivate (resume a paused plan by id), set_thinking (rewrite the plan-level problem model — pass the new model in the 'thinking' field), approve (record the user's approval of a plan that is awaiting review, releasing the execution gate — only valid in a user turn AFTER the plan was written or last revised).",
             },
             "step_id": {
                 "type": "integer",
@@ -205,6 +205,20 @@ class PlanUpdateTool(Tool):
         action = kwargs["action"]
         thinking = kwargs.get("thinking")
         try:
+            if action == "approve":
+                # The review gate (guard/plan_review.py) has already verified
+                # that a user turn arrived after the plan was written; this call
+                # is the RECORD of that approval, and the guard releases on the
+                # persisted state, never on the agent's assertion alone.
+                note = kwargs.get("notes") or ""
+                plan = self._plan.approve_review(note=note)
+                if not plan:
+                    return "ERROR: no active plan to approve."
+                return (
+                    f"Plan '{plan.get('title', '')}' marked APPROVED — the review "
+                    "gate is released. Work the steps in order and close each one "
+                    "at its own acceptance gate."
+                )
             if action == "set_thinking":
                 if not thinking or not str(thinking).strip():
                     return "ERROR: thinking text required for set_thinking."

@@ -28,6 +28,22 @@ from __future__ import annotations
 import os
 
 from flagscale_agent.react.guard import Guard, GuardContext, GuardVerdict
+from flagscale_agent.react.display import has_override_completion, trailing_sentinel
+
+
+def _carries_completion_marker(text: str) -> bool:
+    """True when *text* ends in a [TASK_COMPLETE] sentinel (the kernel's own test).
+
+    Deliberately imports the SAME two predicates the kernel uses to decide it is
+    looking at a stop signal, so this gate can never disagree with the detector
+    about whether a marker is present (a divergence would make the gate silent
+    on exactly the messages it exists to reject). Decoration-tolerant and
+    end-anchored: a mention quoted mid-reply is not a marker.
+    """
+    if not text:
+        return False
+    stripped = text.rstrip()
+    return trailing_sentinel(stripped) == "[TASK_COMPLETE]" or has_override_completion(stripped)
 
 
 def _tool_result_indicates_failure(result) -> bool:
@@ -147,6 +163,24 @@ class PlanGuard(Guard):
 
     def check_pre(self, ctx: GuardContext) -> GuardVerdict | None:
         if not ctx.tool_name:
+            # ── COMPLETION GATE (proposal prop_02a98af5) ──────────────────
+            # Reject a [TASK_COMPLETE] stop signal while the ACTIVE plan still
+            # has open steps, or a step whose declared acceptance never got any
+            # recorded evidence. Observed failure this targets: an agent emits
+            # "…仍在进行。[TASK_COMPLETE]" while the work is still running — the
+            # milestone gets mistaken for the task under stop-signal pressure.
+            #
+            # Why this is not the block that livelocked weak models: that one was
+            # NON-overridable and fired with no plan at all, so a model that
+            # neither planned nor overrode could only spin (measured: reward 0).
+            # This gate (a) only fires when a plan the agent itself authored has
+            # open items, (b) is overridable in one line (_override_reason: …),
+            # and (c) is backed by the kernel's completion-livelock breaker
+            # (MAX_CONSECUTIVE_COMPLETION_BLOCKS), which stops the turn instead
+            # of spinning if the agent re-emits the marker without acting.
+            return self._completion_gate(ctx)
+
+
             # No completion-time gate. Completing without a plan is intentionally
             # NOT blocked: the old NON-OVERRIDABLE completion block livelocked weak
             # models (they neither reliably override nor plan_create, so the loop
@@ -234,6 +268,91 @@ class PlanGuard(Guard):
             )
 
         return None
+
+    # ── Completion gate (prop_02a98af5) ──────────────────────────────────
+    #: Statuses that mean "this step is closed". Anything else is OPEN.
+    _CLOSED_STATUSES = ("done", "skipped")
+
+    def _completion_gate(self, ctx: GuardContext) -> GuardVerdict | None:
+        """Block a [TASK_COMPLETE] that contradicts the plan's own state.
+
+        Reads the plan it was GIVEN (never an inference about the work): a step
+        is open iff its status is not done/skipped, and a done step is
+        unevidenced iff it declared acceptance criteria but recorded no
+        verification line. Both are facts the agent itself wrote, so the block
+        message can name them instead of guessing what is missing.
+        """
+        # Only this turn's fresh marker text counts: scanning history would
+        # re-fire the gate on a stale [TASK_COMPLETE] at the top of every later
+        # iteration (the kernel's top-of-loop check passes llm_responded=False).
+        if not (ctx.llm_responded and ctx.assistant_text):
+            return None
+        if not _carries_completion_marker(ctx.assistant_text):
+            return None
+        if self._task_plan is None:
+            return None
+        plan = self._task_plan.get_active()
+        if not plan:
+            # No active plan == no structural supervisor to contradict. A plan
+            # that was completed/abandoned leaves this None on purpose: finishing
+            # after closing your plan is the correct ending, not a violation.
+            return None
+
+        steps = plan.get("steps") or []
+        open_steps = [s for s in steps
+                      if s.get("status") not in self._CLOSED_STATUSES]
+        unevidenced = [
+            s for s in steps
+            if s.get("status") == "done"
+            and (s.get("acceptance") or [])
+            and not (s.get("verification") or [])
+        ]
+        if not open_steps and not unevidenced:
+            return None
+
+        lines = [
+            "[Plan] Stop-marker blocked: the active plan is not finished, so "
+            f"'{plan.get('title', '')}' cannot be called complete yet.",
+        ]
+        if open_steps:
+            lines.append(f"{len(open_steps)} step(s) still open:")
+            for s in open_steps[:6]:
+                lines.append(
+                    f"  • step {s.get('id')}: [{s.get('status')}] "
+                    f"{s.get('title', '')}"
+                )
+            if len(open_steps) > 6:
+                lines.append(f"  (+{len(open_steps) - 6} more)")
+        if unevidenced:
+            ids = ", ".join(str(s.get("id")) for s in unevidenced[:6])
+            lines.append(
+                f"{len(unevidenced)} step(s) marked done carry acceptance "
+                f"criteria but no recorded evidence: step {ids}."
+            )
+        lines.append(
+            "Close ONE of these ways before emitting the marker again:\n"
+            "  (a) finish the step, then plan_update(action='step_done', "
+            "step_id=N, verification=[...]) with the command and its output;\n"
+            "  (b) it genuinely does not apply — plan_update(action='step_skip', "
+            "step_id=N, notes='<why>');\n"
+            "  (c) it is no longer in scope — say so in the plan "
+            "(add_steps/update_acceptance) so the plan matches reality;\n"
+            "  (d) you are only WAITING on something external — emit "
+            "[NEED_USER_INPUT] instead of [TASK_COMPLETE] (a completed milestone "
+            "is not a completed task);\n"
+            "  (e) the plan is simply wrong and completing is still right — "
+            "re-emit with `_override_reason: <why>`."
+        )
+        return GuardVerdict.block(
+            message="\n".join(lines),
+            reason="completion_with_open_plan_steps",
+            category="task_complete_plan_state",
+            # Overridable ON PURPOSE — see the docstring on the removed
+            # non-overridable gate: a model that cannot find its way out of a
+            # block must be able to leave deliberately, or the gate costs the
+            # whole run.
+            overridable=True,
+        )
 
     def check_post(self, ctx: GuardContext) -> GuardVerdict | None:
         """Settlement site for the no-plan obligation, and the plan-order notice.

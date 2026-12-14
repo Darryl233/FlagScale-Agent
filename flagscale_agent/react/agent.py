@@ -547,6 +547,16 @@ class WorkerAgent:
         self._plan_guard = PlanGuard(task_plan=self.task_plan)
         guard_registry.register(self._plan_guard)
 
+        # PlanReviewGuard (proposal prop_1da25bd7): after plan_create in an
+        # INTERACTIVE session, the plan is handed to the user for review before
+        # any executing tool runs. Single-shot/unattended runs disable it
+        # (_run_single_shot calls set_single_shot(True)) — there is no human to
+        # reply there, so a review gate would only deadlock the worker until its
+        # deadline. Env kill switch: FLAGSCALE_PLAN_REVIEW=off.
+        from flagscale_agent.react.guard.plan_review import PlanReviewGuard
+        self._plan_review_guard = PlanReviewGuard(task_plan=self.task_plan)
+        guard_registry.register(self._plan_review_guard)
+
         # Plan enforcement guard
         from flagscale_agent.react.guard.plan_update import PlanUpdateGuard
         guard_registry.register(PlanUpdateGuard(task_plan=self.task_plan))
@@ -697,6 +707,11 @@ class WorkerAgent:
             call_llm_fn=self._call_llm_stream,
             task_plan=self.task_plan,
             time_budget_stats_fn=self._task_budget_stats,
+            # User-turn index, read by guards that require an actual HUMAN reply
+            # (the plan-review gate). `self.turn_count` advances once per
+            # _react_loop == once per user message (agent.py _react_loop), so it
+            # is a real turn boundary, unlike the prompt builder's counter.
+            user_turn_count_fn=lambda: self.turn_count,
             on_response_fn=self._on_kernel_response,
             on_tool_results_fn=self._on_kernel_tool_results,
         )
@@ -1979,6 +1994,8 @@ class WorkerAgent:
         if resume_msg is not None:
             if getattr(self, "_plan_guard", None) is not None:
                 self._plan_guard.set_single_shot(True)
+            if getattr(self, "_plan_review_guard", None) is not None:
+                self._plan_review_guard.set_single_shot(True)
             if getattr(self, "_startup_guard", None) is not None:
                 self._startup_guard.set_single_shot(True)
             self._restore_for_resume()
@@ -1997,6 +2014,10 @@ class WorkerAgent:
         # after an observation budget) rather than merely reminding.
         if getattr(self, "_plan_guard", None) is not None:
             self._plan_guard.set_single_shot(True)
+        # No human is present in an unsupervised run: a review gate would block
+        # every executing tool until the deadline with nobody able to approve.
+        if getattr(self, "_plan_review_guard", None) is not None:
+            self._plan_review_guard.set_single_shot(True)
         # Same rationale: no human to nudge toward setup discipline, so the
         # StartupGuard enables its single-shot phases (NetworkProbePhase requiring
         # a lightweight probe before the first heavy net op, and ResearchPhase

@@ -486,6 +486,99 @@ class TaskPlan:
         """
         return self._budget_sec
 
+    # ── Human review of a freshly created plan (proposal prop_1da25bd7) ──────
+    # The gate itself lives in guard/plan_review.py; the STATE lives here so it
+    # is persisted with the plan (a reload/reconnect must not silently release a
+    # review that never happened) and so a single accessor answers "may this plan
+    # be executed yet?".
+    #
+    # Absent key == "no review required": a plan created before this feature, or
+    # one created while the gate is off (single-shot/unattended), keeps executing
+    # exactly as before. Only an explicit pending marker blocks.
+    REVIEW_PENDING = "pending"
+    REVIEW_APPROVED = "approved"
+
+    def review(self) -> dict:
+        """The active plan's review record, or {} when there is none."""
+        plan = self.get_active()
+        if not plan:
+            return {}
+        return plan.get("review") or {}
+
+    def review_state(self) -> str:
+        return str(self.review().get("state") or "")
+
+    def review_baseline(self) -> int:
+        """User-turn index at which the plan (or its last revision) was authored.
+
+        An approval is only credible from a LATER user turn than this one: the
+        agent may not approve the plan it just wrote in the same turn it wrote
+        it, because no human has seen it at that point.
+        """
+        try:
+            return int(self.review().get("baseline_user_turn") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def set_review_pending(self, baseline_user_turn: int, note: str = "") -> Optional[dict]:
+        """Mark the active plan as awaiting the user's review."""
+        with self._lock:
+            plan = self.get_active()
+            if not plan:
+                return None
+            prev = plan.get("review") or {}
+            try:
+                rounds = int(prev.get("rounds") or 0)
+            except (TypeError, ValueError):
+                rounds = 0
+            plan["review"] = {
+                "state": self.REVIEW_PENDING,
+                "rounds": rounds + 1,
+                "baseline_user_turn": int(baseline_user_turn),
+                "requested_at": time.time(),
+                "approved_at": 0.0,
+                "approved_user_turn": 0,
+                "note": note or "",
+            }
+            self._save(plan)
+            return plan
+
+    def refresh_review_baseline(self, user_turn: int) -> Optional[dict]:
+        """A revision while pending re-arms the gate: a NEWER user turn is needed.
+
+        Without this, "user asks for a change" would itself license approval of
+        the changed plan in the same reply — the review would be of a document
+        the user never saw.
+        """
+        with self._lock:
+            plan = self.get_active()
+            if not plan:
+                return None
+            rev = plan.get("review") or {}
+            if rev.get("state") != self.REVIEW_PENDING:
+                return plan
+            rev["baseline_user_turn"] = int(user_turn)
+            rev["requested_at"] = time.time()
+            plan["review"] = rev
+            self._save(plan)
+            return plan
+
+    def approve_review(self, user_turn: int = 0, note: str = "") -> Optional[dict]:
+        """Record the user's approval, releasing the execution gate."""
+        with self._lock:
+            plan = self.get_active()
+            if not plan:
+                return None
+            rev = plan.get("review") or {}
+            rev["state"] = self.REVIEW_APPROVED
+            rev["approved_at"] = time.time()
+            rev["approved_user_turn"] = int(user_turn)
+            if note:
+                rev["approval_note"] = note
+            plan["review"] = rev
+            self._save(plan)
+            return plan
+
     def _plan_path(self, plan_id: str) -> str:
         # Prevent path traversal
         if not _PLAN_ID_RE.match(plan_id):

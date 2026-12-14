@@ -72,6 +72,12 @@ class KernelDeps:
     # read what the model just thought has no other route to it. Overwritten
     # every iteration — a guard must never treat it as a transcript.
     last_thinking_text: str = ""
+    # () -> int: how many USER turns this session has run (1-based index of
+    # the current turn). Supplied by the owner (agent.py) from its own
+    # turn counter, which advances once per user message — NOT per LLM
+    # iteration and not on the prompt builder's intra-turn rebuilds, so a
+    # gate that requires a HUMAN reply can tell the two apart.
+    user_turn_count_fn: Callable | None = None
     time_budget_stats_fn: Callable | None = None  # () -> {elapsed, budget, remaining, pct} | None
     # Hard wall-clock stop: when the injected budget stats report remaining <= 0,
     # the loop stops BEFORE the next LLM call, prints a timeout notice and sets
@@ -1750,6 +1756,9 @@ class AgentKernel:
             tool_result=tool_result,
             
             turn_count=getattr(d.config, "_turn_count", 0),
+            user_turn_count=(
+                d.user_turn_count_fn() if d.user_turn_count_fn else 0
+            ),
             context_pressure=history.get_context_pressure() if history else 0.0,
             evictable_indexes=history.get_evictable_indexes() if history else [],
             messages=history.get_messages() if history else [],
