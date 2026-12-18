@@ -1,0 +1,117 @@
+"""Megatron dense and expert groups must each tile the same device set."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+
+from .state import digest
+from .task import number, require
+
+FIELDS = {
+    "tp": "tensor_model_parallel_size",
+    "pp": "pipeline_model_parallel_size",
+    "cp": "context_parallel_size",
+    "ep": "expert_model_parallel_size",
+    "etp": "expert_tensor_parallel_size",
+}
+
+
+def check_layout(task, raw):
+    world = task["cluster"]["world_size"]
+    require(not set(raw) - set(FIELDS) - {"mbs"}, "unknown layout axis")
+    layout = {k: number(raw.get(k, 1), k, integer=True, minimum=1) for k in (*FIELDS, "mbs")}
+    tp, pp, cp, ep, etp, mbs = (layout[k] for k in (*FIELDS, "mbs"))
+    dp, rem = divmod(world, tp * pp * cp)
+    require(not rem and dp, "invalid dense groups")
+    edp, rem = divmod(world, etp * ep * pp)
+    require(not rem and edp, "invalid expert groups")
+    model = {**task.get("template", {}).get("train", {}).get("model", {}), **task["model"]}
+    for field, axis in (
+        ("num_experts", ep),
+        ("num_attention_heads", tp),
+        ("hidden_size", tp),
+        ("num_layers", pp),
+        ("seq_length", cp),
+    ):
+        if model.get(field) is not None:
+            require(model[field] % axis == 0, f"{field} not divisible by {axis}")
+    require(ep == 1 or model.get("num_experts"), "EP requires experts")
+    n, rem = divmod(task["update"]["global_batch_size"], mbs * dp)
+    require(not rem and n, "global batch incompatible with micro batch")
+    return dict(**layout, dense_dp=dp, expert_dp=edp, num_microbatches=n)
+
+
+def initial_layouts(task):
+    system = task.get("template", {}).get("train", {}).get("system", {})
+    default = {k: system.get(v, 1) for k, v in FIELDS.items()}
+    default["mbs"] = (
+        task.get("template", {}).get("train", {}).get("model", {}).get("micro_batch_size", 1)
+    )
+    search = task["search"]
+    if "layouts" in search:
+        return search["layouts"]
+    # Keep a same-partition alternative for validators without a canonical
+    # cross-layout fingerprint and cover a different split in the first batch.
+    layouts = [default, dict(default, mbs=2 if default["mbs"] == 1 else 1)]
+    for tp in (1, 2, 4, 8):
+        for pp in (1, 2, 4):
+            if pp * tp <= task["cluster"]["world_size"]:
+                layouts.append(dict(default, tp=tp, pp=pp))
+    return [*layouts, *[dict(x, mbs=2) for x in layouts]]
+
+
+def render(task, layout, edits):
+    cfg = deepcopy(task.get("template", {}))
+    train = cfg.setdefault("train", {})
+    model = train.setdefault("model", {})
+    system = train.setdefault("system", {})
+    train.setdefault("data", {}).update(task["data"])
+    model.update({k: v for k, v in task["model"].items() if k != "precision"})
+    model.update(task["update"])
+    model["micro_batch_size"] = layout["mbs"]
+    prec = system.setdefault("precision", {})
+    for key in ("bf16", "fp16"):
+        if key in prec or key == task["model"]["precision"]:
+            prec[key] = key == task["model"]["precision"]
+    init = task["initial_state"]
+    if init["mode"] == "init":
+        model["seed"] = init["seed"]
+        require(not system.get("checkpoint", {}).get("load"), "init cannot load a checkpoint")
+    else:
+        system.setdefault("checkpoint", {})["load"] = init["checkpoint"]
+    for axis, key in FIELDS.items():
+        system[key] = layout[axis]
+    for key, value in edits.items():
+        if key == "patch":
+            patch = task["search"]["patches"][value]
+            cfg.setdefault("experiment", {}).setdefault("envs", {})["TRAINING_RSI_PATCH_SHA256"] = (
+                patch["patched_sha256"]
+            )
+        elif key == "recompute":
+            require(value in ("full", "selective"), "invalid recompute mode")
+            model[key] = {"recompute_granularity": value}
+            if value == "full":
+                model[key].update(recompute_method="uniform", recompute_num_layers=1)
+        else:
+            require(
+                key in ("overlap_grad_reduce", "overlap_param_gather", "tp_comm_overlap")
+                and type(value) is bool,
+                f"invalid execution switch {key}",
+            )
+            system[key] = value
+    return cfg
+
+
+def make_plan(task, layout, edits=None, parent=None, opps=()):
+    edits = {**(parent or {}).get("edits", {}), **(edits or {})}
+    config = render(task, layout, edits)
+    fingerprint = digest(config)
+    return dict(
+        plan_id="p-" + digest([fingerprint, (parent or {}).get("plan_id"), list(opps)])[:16],
+        parent_plan_id=(parent or {}).get("plan_id"),
+        opportunities=list(opps),
+        layout=layout,
+        edits=edits,
+        config=config,
+        config_id=fingerprint,
+    )

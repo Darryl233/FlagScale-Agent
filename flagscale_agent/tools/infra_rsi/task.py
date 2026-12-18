@@ -1,0 +1,139 @@
+"""Resolve a task once. Never re-read mutable workload files when resuming."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import yaml
+
+from .state import digest
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def number(value, label, *, integer=False, minimum=0):
+    ok = type(value) is int or (not integer and type(value) is float)
+    require(ok and math.isfinite(value) and value >= minimum, f"invalid {label}: {value!r}")
+    return value
+
+
+def load_yaml(path):
+    obj = yaml.safe_load(path.read_text(encoding="utf-8"))
+    require(isinstance(obj, dict), f"expected a mapping at {path}")
+    return obj
+
+
+def load_task(path: Path):
+    task = load_yaml(path)
+    require(
+        task["schema_version"] == 1 and task["task_id"], "expected schema_version 1 and task_id"
+    )
+    for name in ("model", "data", "update", "cluster"):
+        obj = task[name]
+        spec = obj.pop("inventory" if name == "cluster" else "spec", {})
+        if isinstance(spec, str):
+            spec = load_yaml(path.parent / spec)
+        require(isinstance(spec, dict), f"invalid {name} spec")
+        task[name] = {**spec, **obj}
+        require(task[name], f"missing {name} constraints")
+    c = task["cluster"]
+    require(c["backend"] in ("replay", "ascend_pair"), "unknown backend")
+    world = number(c["world_size"], "world_size", integer=True, minimum=1)
+    cap = c["capacity_gib"]
+    if not isinstance(cap, list):
+        cap = [cap] * world
+    require(len(cap) == world, "one capacity per rank required")
+    c["capacity_gib"] = [number(x, "capacity_gib", minimum=0.001) for x in cap]
+    if c["backend"] == "ascend_pair":
+        require(world == 32, "ascend_pair requires 2 x 16 ranks")
+        launcher = (path.parent / c["launcher"]).resolve(strict=True)
+        c["launcher"] = str(launcher)
+        template = (
+            (path.parent / c["template"])
+            if "template" in c
+            else launcher.parent / "baseline/train.yaml"
+        )
+        task["template"] = load_yaml(template)
+        require("replay" not in task, "replay data forbidden for live tasks")
+    else:
+        if isinstance(task["replay"], str):
+            task["replay"] = load_yaml(path.parent / task["replay"])
+        require(task["replay"], "replay requires an explicit fixture")
+    number(task["model"]["seq_length"], "seq_length", integer=True, minimum=1)
+    number(task["update"]["global_batch_size"], "GBS", integer=True, minimum=1)
+    require(task["model"]["precision"] in ("bf16", "fp16", "fp32"), "unsupported precision")
+    initial = task["initial_state"]
+    if initial["mode"] == "init":
+        number(initial["seed"], "initial seed", integer=True)
+    else:
+        require(
+            initial["mode"] == "resume"
+            and initial["checkpoint"]
+            and initial["digest"]
+            and "data_cursor" in initial,
+            "resume requires checkpoint, digest and data_cursor",
+        )
+    m = task["measurement"]
+    number(m["warmup_updates"], "warmup", integer=True)
+    number(m["timed_updates"], "window", integer=True, minimum=1)
+    require(
+        m["warmup_updates"] + m["timed_updates"] >= 3,
+        "reference must cover the three smoke updates",
+    )
+    number(m["pairs"], "pairs", integer=True, minimum=2)
+    number(m.setdefault("min_delta_ms", 0), "min_delta_ms")
+    require(task["numerics"]["reference"] == "trusted_entry", "expected trusted_entry reference")
+    checks = task["numerics"]["checks"]
+    require(
+        checks and len({x["metric"] for x in checks}) == len(checks), "missing or duplicate checks"
+    )
+    for check in checks:
+        for field in ("rtol", "atol"):
+            number(check[field], field)
+    for key, val in task.get("budget", {}).items():
+        require(key in ("wall_minutes", "device_hours", "max_runs"), f"unknown budget {key}")
+        number(val, key, integer=key == "max_runs")
+    s = task.setdefault("search", {})
+    if "selective_extra_gib" in s:
+        upper = s["selective_extra_gib"]
+        upper = upper if isinstance(upper, list) else [upper] * world
+        require(len(upper) == world, "one selective upper bound per rank required")
+        s["selective_extra_gib"] = [number(x, "selective_extra_gib") for x in upper]
+    for key, bounds in s.get("switch_extra_gib", {}).items():
+        require(
+            key in ("overlap_grad_reduce", "overlap_param_gather", "tp_comm_overlap"),
+            "unknown optimization switch",
+        )
+        require(
+            isinstance(bounds, list) and len(bounds) == world, "one upper bound per rank required"
+        )
+        for x in bounds:
+            number(x, "switch_extra_gib")
+    if "patches" in s:
+        from .patches import freeze
+
+        s["patches"] = {k: freeze(spec, path.parent) for k, spec in s["patches"].items()}
+    for key, default in (
+        ("max_layouts", 4),
+        ("max_candidates", 4),
+        ("max_depth", 1),
+        ("timeout_s", 1800),
+    ):
+        number(s.setdefault(key, default), key, integer=True, minimum=1)
+    number(s.setdefault("margin_gib", 0.5), "margin_gib")
+    number(s.setdefault("estimate_s", s["timeout_s"]), "estimate_s", minimum=0.001)
+    ranks = s.setdefault("profile_ranks", list(range(world)))
+    require(
+        ranks
+        and len(set(ranks)) == len(ranks)
+        and all(type(r) is int and 0 <= r < world for r in ranks),
+        "invalid profile_ranks",
+    )
+    task["workload_id"] = digest(
+        {k: task[k] for k in ("model", "data", "update", "initial_state", "numerics")}
+    )
+    return task

@@ -1,0 +1,79 @@
+"""Explicit synthetic fixtures for reproducible offline controller tests."""
+
+from __future__ import annotations
+
+from ..state import digest
+
+
+def run(task, plan, order, work):
+    layout = plan["layout"]
+    m = task["measurement"]
+    rows = task["replay"]["cases"]
+    case = next(
+        (
+            c
+            for c in rows
+            if all(layout[k] == v for k, v in c["layout"].items())
+            and c.get("edits", {}) == plan["edits"]
+        ),
+        None,
+    )
+    if case is None:
+        return dict(status="failed", reason="no_replay_case", device_seconds=0)
+    world = task["cluster"]["world_size"]
+    base = dict(
+        status="passed",
+        run_id=order["run_id"],
+        plan_id=plan["plan_id"],
+        config_id=plan["config_id"],
+        workload_id=task["workload_id"],
+        devices=[f"sim-{r}" for r in range(world)],
+        environment="synthetic",
+        initial_id=digest(task["initial_state"]),
+        layout=layout,
+        edits=plan["edits"],
+        device_seconds=world * case.get("seconds", 1),
+    )
+    kind = order["kind"]
+    if "failure" in case:
+        return dict(base, status="failed", reason=case["failure"])
+    if kind == "profile":
+        trace = case.get("trace", {"opportunities": []})
+        if "follow_up_of" in order:
+            trace = case.get("follow_up", {})
+        return dict(
+            base, profiler=True, captured_ranks=order["capture"]["global_ranks"], trace=trace
+        )
+    samples = case["step_ms"]
+    value = samples[order.get("pair_index", 0) % len(samples)]
+    count = 3 if kind == "smoke" else m["warmup_updates"] + m["timed_updates"]
+    gbs = task["update"]["global_batch_size"]
+    updates = []
+    for i in range(count):
+        metrics = {
+            key: values[i % len(values)] for key, values in task["replay"]["metrics"].items()
+        }
+        metrics.update(case.get("metrics", {}))
+        updates.append(
+            dict(
+                metrics,
+                iteration=i + 1,
+                step_ms=value,
+                samples=gbs,
+                sample_id=f"batch-{i}",
+                tokens=gbs * task["model"]["seq_length"],
+                skipped=False,
+            )
+        )
+    return dict(
+        base,
+        profiler=False,
+        updates=updates,
+        peak_gib=case["peak_gib"],
+        window=dict(
+            start=m["warmup_updates"] + 1,
+            count=m["timed_updates"],
+            drained=True,
+            elapsed_ms=value * m["timed_updates"],
+        ),
+    )
