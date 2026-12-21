@@ -1,4 +1,4 @@
-"""Mac-side H100 transport. Every launch is journaled before the first submit RPC."""
+"""SSH and Docker transport. Every launch is journaled before the first submit RPC."""
 
 from __future__ import annotations
 
@@ -11,48 +11,81 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
+from ..environment import environment_id, framework_adapter
+from ..isolation import evidence_file
 from ..runner import Pending
 from ..state import Conflict, digest, encode, publish, read
 from ..task import require
-from . import h100_pool as pool, h100_training as training
+from . import resource_pool as pool
 
 HERE = Path(__file__).parent
 
 
+def prepare_task(task, base):
+    require(
+        set(task["execution"])
+        == {"type", "python", "image_id", "container", "inputs_dir", "work_dir"},
+        "unexpected or missing SSH/Docker fields",
+    )
+    validate_access(task)
+
+
+def validate_access(task):
+    pool.validate_cluster(task)
+
+
+def preflight(task, root):
+    facts = discover(task, root)
+    return dict(
+        platform=task["hardware"]["model"],
+        observed_model=facts.get("observed_model"),
+        nodes=facts["nodes"],
+        device_count=len(facts["devices"]),
+        sources=len(facts["inventory"]["sources"]),
+        input_id=digest(facts["inventory"]),
+        submitted=False,
+    )
+
+
 def remote(group, index, request):
-    cluster = group["cluster"]
-    pool.validate_group(cluster, group)
+    task = group["task"]
+    cluster, execution = task["cluster"], task["execution"]
+    pool.validate_group(task, group)
     require(0 <= index < len(group["nodes"]), "invalid target node")
     require(
-        request["work_dir"] == cluster["work_dir"]
-        and request.get("inputs", cluster["inputs_dir"]) == cluster["inputs_dir"],
+        request["work_dir"] == execution["work_dir"]
+        and request.get("inputs", execution["inputs_dir"]) == execution["inputs_dir"],
         "request outside authorized mounts",
     )
+    inspector = ""
     if request["action"] in ("inputs", "check"):
+        framework = framework_adapter(task)
         require(
-            request["framework_root"] == cluster["framework_root"]
-            and request["entrypoint"] == training.entrypoint({"cluster": cluster}),
-            "unexpected framework or training entry",
+            all(request.get(k) == v for k, v in framework.input_fields(task).items()),
+            "unexpected input or framework fields",
         )
+        # Only input checks need the framework's trusted, standalone inventory probe.
+        inspector = framework.input_probe(task)
     host = group["nodes"][index]
     cid = group["container_ids"][host]
     # No model-generated shell fragments. Serialize the whole request as data.
     payload = dict(
         request,
         node=index,
-        gpus_per_node=cluster["gpus_per_node"],
+        devices_per_node=cluster["devices_per_node"],
         world_size=cluster["world_size"],
     )
     body = base64.b64encode(encode(payload).encode()).decode()
-    helper = (HERE / "h100_node.py").read_text()
+    helper = (HERE / "remote_node.py").read_text()
     script = f"""set -eu
-docker exec -i {cid} {shlex.quote(cluster["python"])} -I -B - <<'TRAINING_RSI'
-__name__ = "h100_control"
+docker exec -i {cid} {shlex.quote(execution["python"])} -I -B - <<'TRAINING_RSI'
+__name__ = "training_control"
 {helper}
+{inspector}
 import base64
 request = json.loads(base64.b64decode("{body}"))
 try:
-    print(json.dumps(serve(request),allow_nan=False))
+    print(json.dumps(serve(request, inspect_inputs={"inputs" if inspector else "None"}),allow_nan=False))
 except Exception as exc:
     print(json.dumps(dict(remote_error=str(exc)[:240])))
 TRAINING_RSI
@@ -69,26 +102,17 @@ def broadcast(group, request):
         return [j.result() for j in jobs]
 
 
-def input_fields(task):
-    return dict(
-        inputs=task["cluster"]["inputs_dir"],
-        manifest=task["data"]["manifest"],
-        model=task["model"],
-        framework_root=task["cluster"]["framework_root"],
-        entrypoint=training.entrypoint(task),
-        min_sources=task["data"].get("min_sources", 1),
-    )
-
-
 def discover(task, root):
+    execution = task["execution"]
+    training = framework_adapter(task)
     group = pool.discover(task, root)
     copies = broadcast(
-        dict(group, cluster=task["cluster"]),
+        dict(group, task=task),
         dict(
             action="inputs",
-            work_dir=task["cluster"]["work_dir"],
-            origin_id=task["cluster"].get("origin_id"),
-            **input_fields(task),
+            work_dir=execution["work_dir"],
+            origin_id=execution.get("origin_id"),
+            **training.input_fields(task),
         ),
     )
     require(all(c == copies[0] for c in copies), "heterogeneous model, data or training entry")
@@ -104,40 +128,45 @@ def release_completed(work, order):
     root = work.parents[1]
     terminal = read(work / "receipt.json")
     ticket = ticket_for(root, order)
-    cluster = read(root / "task.json")["cluster"]
-    pool.validate_cluster(cluster)
+    task = read(evidence_file(root, root / "task.json"))
+    pool.validate_cluster(task)
     if (
         terminal.get("ticket") != ticket
         or terminal.get("run_id") != order["run_id"]
         or terminal.get("status") not in ("passed", "failed")
-        or len(order["devices"]) != cluster["world_size"]
-        or terminal.get("terminal_nodes") != list(range(pool.node_count(cluster)))
+        or len(order["devices"]) != task["cluster"]["world_size"]
+        or terminal.get("terminal_nodes") != list(range(pool.node_count(task)))
     ):
-        raise Conflict("cannot release H100 lease without matched node receipts")
+        raise Conflict("cannot release device lease without matched node receipts")
     pool.release(root, order["devices"], ticket)
 
 
 def bundle(task, plan, order, group, base, ticket):
+    training = framework_adapter(task)
     spec = training.command(task, plan, order, group["inventory"], base)
     port = 20000 + int(ticket[:8], 16) % 20000
-    tree = task["cluster"]["framework_root"]
-    directory = PurePosixPath(training.entrypoint(task)).parent
-    width = task["cluster"]["gpus_per_node"]
+    deploy = training.deployment(task)
+    require(
+        "training_entry.py" in deploy["files"]
+        and set(deploy["files"]) <= {"training_entry.py", "observe.py", "device_observe.py"},
+        "unexpected training files",
+    )
+    width = task["cluster"]["devices_per_node"]
     launch = dict(
         port=port,
         args=spec["args"],
         env=spec["env"],
-        pythonpath=f"{tree}:{directory.parent}:{directory}",
-        gpus_per_node=width,
+        pythonpath=deploy["pythonpath"],
+        log_marker=deploy.get("log_marker", ""),
+        devices_per_node=width,
         world_size=task["cluster"]["world_size"],
     )
     files = {
         "hostfile": "".join(f"{host} slots={width}\n" for host in group["nodes"]),
         "control.json": encode(spec["control"]),
         "launch.json": encode(launch),
-        "node.py": (HERE / "h100_node.py").read_text(),
-        "h100_observe.py": (HERE / "h100_observe.py").read_text(),
-        "observe.py": (HERE / "observe.py").read_text(),
+        "node.py": (HERE / "remote_node.py").read_text(),
+        **deploy["files"],
     }
     if "patch" in plan["edits"]:
         files["variant.py"] = task["search"]["patches"][plan["edits"]["patch"]]["text"]
@@ -147,6 +176,7 @@ def bundle(task, plan, order, group, base, ticket):
 def prepare(task, plan, order, work, group, request):
     root = work.parents[1]
     ticket = request["ticket"]
+    training = framework_adapter(task)
     spec, files, port = bundle(task, plan, order, group, PurePosixPath(request["base"]), ticket)
     hashes = {name: hashlib.sha256(content.encode()).hexdigest() for name, content in files.items()}
     # Re-probe at submission, with the lease held. Never change nodes in a series.
@@ -173,7 +203,7 @@ def prepare(task, plan, order, work, group, request):
             action="check",
             inventory=group["inventory"],
             hashes=hashes,
-            **input_fields(task),
+            **training.input_fields(task),
         ),
     )
     require(all(r["ticket"] == ticket for r in checked), "missing prepare acknowledgement")
@@ -185,12 +215,14 @@ def prepare(task, plan, order, work, group, request):
         dict(
             request,
             hashes=hashes,
+            cluster_id=environment_id(task),
             nodes=group["nodes"],
             devices=group["devices"],
             port=port,
             started=time.time(),
         ),
     )
+    return hashes
 
 
 def terminal(group, request, timeout_s, work):
@@ -227,16 +259,17 @@ def terminal(group, request, timeout_s, work):
 
 def execute(task, plan, order, work):
     root = work.parents[1]
-    cluster = task["cluster"]
-    group = read(root / "facts/cluster.json")
+    cluster, execution = task["cluster"], task["execution"]
+    training = framework_adapter(task)
+    group = read(evidence_file(root, root / "facts/cluster.json"))
     # Cached facts must never grant continued access after storage authorization
     # is revoked. Recheck before any SSH call, even when only polling a journal.
-    pool.validate_group(cluster, group)
+    pool.validate_group(task, group)
     pinned = pool.pinned(task, root)
     require(
-        pinned and all(group.get(k) == v for k, v in pinned.items()), "pinned H100 group changed"
+        pinned and all(group.get(k) == v for k, v in pinned.items()), "pinned device group changed"
     )
-    group = dict(group, cluster=cluster)
+    group = dict(group, task=task)
     ticket = ticket_for(root, order)
     require(group["devices"] == order["devices"], "frozen devices changed")
     require(
@@ -244,12 +277,12 @@ def execute(task, plan, order, work):
         and order["run_id"] == work.name,
         "invalid run location",
     )
-    base = PurePosixPath(cluster["work_dir"]) / order["experiment_id"] / order["run_id"]
+    base = PurePosixPath(execution["work_dir"]) / order["experiment_id"] / order["run_id"]
     request = dict(
         base=str(base),
         ticket=ticket,
-        work_dir=cluster["work_dir"],
-        origin_id=cluster.get("origin_id") or order["experiment_id"],
+        work_dir=execution["work_dir"],
+        origin_id=execution.get("origin_id") or order["experiment_id"],
     )
     marker = work / "submitted.json"
     try:
@@ -259,30 +292,31 @@ def execute(task, plan, order, work):
     try:
         if not marker.exists():
             try:
-                prepare(task, plan, order, work, group, request)
+                hashes = prepare(task, plan, order, work, group, request)
             finally:
                 # No submit operation is allowed until this marker exists.
                 if not marker.exists():
                     pool.release(root, order["devices"], ticket)
-            response = broadcast(group, dict(request, action="submit"))
+            response = broadcast(group, dict(request, action="submit", hashes=hashes))
             publish(work / "submission-ack.json", response)
         else:
-            journal = read(marker)
+            journal = read(evidence_file(root, marker))
             require(
                 all(journal[k] == v for k, v in request.items())
                 and journal["devices"] == order["devices"]
-                and journal["nodes"] == group["nodes"],
+                and journal["nodes"] == group["nodes"]
+                and journal["cluster_id"] == environment_id(task),
                 "unexpected submission journal",
             )
             # Do not require idle devices on resume: this allocation may be busy with this job.
             for host in group["nodes"]:
-                pool.confirm_container(cluster, host, group["container_ids"][host])
+                pool.confirm_container(task, host, group["container_ids"][host])
         results = terminal(group, request, order["timeout_s"], work)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         raise Pending(f"{work.name}: {exc}; resume this run, do not resubmit") from exc
 
     seconds = sum(
-        max(0.0, node["ended"] - node["started"]) * cluster["gpus_per_node"] for node in results
+        max(0.0, node["ended"] - node["started"]) * cluster["devices_per_node"] for node in results
     )
     publish(
         work / "nodes.json", [{k: v for k, v in node.items() if k != "records"} for node in results]
@@ -299,7 +333,7 @@ def execute(task, plan, order, work):
             "launch spec changed",
         )
         raw = training.normalize(task, plan, order, group, spec, results)
-        # Overflow in parsed Megatron numbers must yield a failed receipt,
+        # Overflow in parsed training metrics must yield a failed receipt,
         # not a permanent lease after all supervisors exited.
         encode(raw)
     except (KeyError, IndexError, TypeError, ValueError) as error:

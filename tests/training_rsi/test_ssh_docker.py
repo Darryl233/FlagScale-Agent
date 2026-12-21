@@ -1,4 +1,4 @@
-"""Simulate transport failures at the real H100 controller/lease boundary."""
+"""Simulate transport failures at the real SSH executor/lease boundary."""
 
 import json
 import subprocess
@@ -11,10 +11,16 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from training_rsi import cli, layouts
-from training_rsi.adapters import h100_node as node, h100_pool as pool, h100_ssh as transport
+from training_rsi.adapters import (
+    megatron_inputs,
+    remote_node as node,
+    resource_pool as pool,
+    ssh_docker as transport,
+)
+from training_rsi.environment import environment_id, framework_adapter
 from training_rsi.operations import Tools
 from training_rsi.runner import Pending
-from training_rsi.state import Conflict, State, digest, publish, read
+from training_rsi.state import Conflict, State, publish, read
 from training_rsi.task import load_task
 
 SOURCE = Path(__file__).resolve().parents[2] / "tasks/training-rsi/qwen36-h100/task.yaml"
@@ -23,47 +29,66 @@ SOURCE = Path(__file__).resolve().parents[2] / "tasks/training-rsi/qwen36-h100/t
 @pytest.fixture(autouse=True)
 def authorized(monkeypatch, tmp_path):
     example = yaml.safe_load(SOURCE.read_text())
-    storage = str(Path(example["cluster"]["inputs_dir"]).parent)
+    storage = str(Path(example["execution"]["inputs_dir"]).parent)
     monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", storage)
     monkeypatch.setattr(pool, "ssh", lambda *args, **kw: pytest.fail("no live SSH in this suite"))
     monkeypatch.setattr(pool, "LOCK_DIR", tmp_path / "leases")
 
 
 @pytest.fixture
-def fleet(request, monkeypatch):
-    task = load_task(SOURCE)
+def fleet(request, monkeypatch, tmp_path):
+    source = SOURCE
+    variant = getattr(request, "param", None)
+    if variant:
+        data = yaml.safe_load(SOURCE.read_text())
+        if variant == "H200":
+            data["hardware"]["model"] = "NVIDIA H200"
+            data["cluster"]["capacity_gib"] = 141
+        else:
+            size, width = variant
+            data["cluster"].update(world_size=size * width, devices_per_node=width)
+        source = tmp_path / "task.yaml"
+        source.write_text(yaml.safe_dump(data))
+        if "guide" in data:
+            (tmp_path / data["guide"]).write_text((SOURCE.parent / data["guide"]).read_text())
+    task = load_task(source)
     cluster = task["cluster"]
-    if getattr(request, "param", None):
-        size, width = request.param
-        cluster.update(
-            world_size=size * width, gpus_per_node=width, capacity_gib=[80] * (size * width)
-        )
-    hosts = cluster["hosts"][: pool.node_count(cluster)]
+    hosts = cluster["hosts"][: pool.node_count(task)]
     group = dict(
         nodes=hosts,
         devices=[f"GPU-{i}" for i in range(cluster["world_size"])],
         container_ids={h: "a" * 64 for h in hosts},
-        cluster_id=digest(cluster),
+        cluster_id=environment_id(task),
     )
 
     def discover(task, root):
-        publish(root / "h100-group.json", group)
+        publish(root / "device-group.json", group)
         return group
 
     monkeypatch.setattr(pool, "discover", discover)
     return task, group
 
 
-@pytest.mark.parametrize("fleet", [None, (2, 4)], indirect=True)
+def inventory_sample():
+    return dict(
+        entry="f" * 64,
+        tokenizer="model",
+        sources=[dict(prefix=f"data/{p}", weight=1) for p in ("a", "b")],
+    )
+
+
+@pytest.mark.parametrize("fleet", [None, (2, 4), "H200"], indirect=True)
 def test_resume_after_remote_acceptance_never_relaunches(tmp_path, monkeypatch, fleet):
     task, group = fleet
     root = tmp_path / "experiment"
     size = len(group["nodes"])
-    width = task["cluster"]["gpus_per_node"]
+    width = task["cluster"]["devices_per_node"]
     submitted = []
     recoveries = []
 
-    def confirm(cluster, host, cid):
+    def confirm(resumed, host, cid):
+        assert resumed["hardware"] == task["hardware"]
+        assert environment_id(resumed) == group["cluster_id"]
         assert group["container_ids"][host] == cid
         recoveries.append(host)
 
@@ -73,21 +98,21 @@ def test_resume_after_remote_acceptance_never_relaunches(tmp_path, monkeypatch, 
     def remote(group, i, req):
         action = req["action"]
         if action == "inputs":
-            return dict(
-                tokenizer="model", sources=[dict(prefix=f"data/{p}", weight=1) for p in ("a", "b")]
-            )
+            return inventory_sample()
         ticket = req["ticket"]
         if action == "prepare":
             assert req["files"]["hostfile"].splitlines() == [
                 f"{h} slots={width}" for h in group["nodes"]
             ]
-            assert "h100_observe.py" in req["files"]
+            assert {"training_entry.py", "device_observe.py", "observe.py"} <= req["files"].keys()
             job = json.loads(req["files"]["launch.json"])
-            assert job["gpus_per_node"] == width and job["world_size"] == size * width
-            assert job["pythonpath"].split(":")[0] == task["cluster"]["framework_root"]
+            assert job["devices_per_node"] == width and job["world_size"] == size * width
+            assert job["pythonpath"].split(":")[0] == task["framework"]["root"]
         if action == "submit":
             rid = Path(req["base"]).name
-            assert read(root / "runs" / rid / "submitted.json")["ticket"] == ticket
+            journal = read(root / "runs" / rid / "submitted.json")
+            assert journal["ticket"] == ticket and journal["hashes"] == req["hashes"]
+            assert journal["cluster_id"] == environment_id(task)
             submitted.append((i, ticket))
             if i == size - 1:
                 raise TimeoutError("ack lost")
@@ -112,7 +137,7 @@ def test_resume_after_remote_acceptance_never_relaunches(tmp_path, monkeypatch, 
     with closing(State(root, task)) as state:
         ctl = Tools(state)
         state.put("refs", "start", time.time())
-        ctl.h100_facts()
+        ctl.discover()
         plan = layouts.make_plan(task, layouts.check_layout(task, {}))
         ctl.freeze(plan)
         with pytest.raises(Pending, match="ack lost"):
@@ -123,10 +148,14 @@ def test_resume_after_remote_acceptance_never_relaunches(tmp_path, monkeypatch, 
     assert sorted(i for i, _ in submitted) == list(range(size))
     with closing(State(root)) as state:
         ctl = Tools(state)
-        ctl.h100_facts()
+        ctl.discover()
         with monkeypatch.context() as broken:
             broken.delenv("TRAINING_RSI_STORAGE_ROOT")
             with pytest.raises((ValueError, Pending), match="TRAINING_RSI_STORAGE_ROOT"):
+                ctl.run(plan, "smoke", "probe")
+        with monkeypatch.context() as changed:
+            changed.setitem(state.task["hardware"], "model", "NVIDIA other")
+            with pytest.raises((ValueError, Pending), match="cluster changed"):
                 ctl.run(plan, "smoke", "probe")
         assert not recoveries
         with pytest.raises(Pending, match="identities"):
@@ -148,7 +177,7 @@ def test_failed_preparation_never_submits_or_strands_lease(tmp_path, monkeypatch
 
     def remote(group, i, req):
         if req["action"] == "inputs":
-            return dict(tokenizer="model", sources=[dict(prefix=x, weight=1) for x in ("a", "b")])
+            return inventory_sample()
         assert req["action"] in ("prepare", "check")
         if req["action"] == "check":
             raise RuntimeError("frozen input changed")
@@ -158,7 +187,7 @@ def test_failed_preparation_never_submits_or_strands_lease(tmp_path, monkeypatch
     with closing(State(tmp_path / "run", task)) as state:
         state.put("refs", "start", time.time())
         ctl = Tools(state)
-        ctl.h100_facts()
+        ctl.discover()
         p = layouts.make_plan(task, layouts.check_layout(task, {}))
         with pytest.raises(Pending, match="frozen input"):
             ctl.run(p, "smoke", "probe")
@@ -204,7 +233,13 @@ def test_supervisor_uses_hostfile_geometry_for_launch_and_collection(tmp_path, m
     publish(
         base / "launch.json",
         dict(
-            gpus_per_node=2, world_size=6, env={}, port=23456, args=[], pythonpath="/test/framework"
+            devices_per_node=2,
+            world_size=6,
+            env={},
+            port=23456,
+            args=[],
+            pythonpath="/test/framework",
+            log_marker="sample metric",
         ),
     )
     launched = []
@@ -225,6 +260,7 @@ def test_supervisor_uses_hostfile_geometry_for_launch_and_collection(tmp_path, m
     (command,) = launched
     assert command[command.index("--nproc-per-node") + 1] == "2"
     assert command[command.index("--nnodes") + 1] == "3"
+    assert command[-1] == str(base / "training_entry.py")
     request = dict(
         base=str(base),
         node=1,
@@ -233,14 +269,17 @@ def test_supervisor_uses_hostfile_geometry_for_launch_and_collection(tmp_path, m
         work_dir=str(workspace),
         origin_id="experiment",
         world_size=6,
-        gpus_per_node=2,
+        devices_per_node=2,
     )
     with pytest.raises(ValueError, match="terminal"):
         node.serve(request)
     monkeypatch.setattr(node, "proc_start", lambda pid: None)
     for rank in range(6):
         publish(base / f"rank_{rank}.json", dict(rank=rank))
-    assert node.serve(request)["records"] == [{"rank": 2}, {"rank": 3}]
+    (folder / "torchrun.log").write_text("not a metric\nsample metric 1\n")
+    collected = node.serve(request)
+    assert collected["records"] == [{"rank": 2}, {"rank": 3}]
+    assert collected["lines"] == ["sample metric 1"]
     with pytest.raises(ValueError, match="node index"):
         node.serve(dict(request, node=3))
 
@@ -250,6 +289,7 @@ def test_remote_helper_runs_as_sent_without_shell_expansion(tmp_path, monkeypatc
 
     def local(host, script, timeout):
         assert host == group["nodes"][0]
+        assert "def inputs(" not in script
         body = script.split("<<'TRAINING_RSI'\n")[1].rsplit("\nTRAINING_RSI", 1)[0]
         # Offline CI may disallow even a loopback bind. Only stub this kernel call.
         stub = "import socket\nsocket.socket.bind = lambda self, address: None\n"
@@ -265,10 +305,8 @@ def test_remote_helper_runs_as_sent_without_shell_expansion(tmp_path, monkeypatc
     monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", str(tmp_path.resolve()))
     work = tmp_path.resolve() / "work"
     work.mkdir()
-    cluster = dict(
-        task["cluster"], work_dir=str(work), inputs_dir=str(tmp_path.resolve() / "inputs")
-    )
-    group = dict(group, cluster=cluster, cluster_id=digest(cluster))
+    task["execution"].update(work_dir=str(work), inputs_dir=str(tmp_path.resolve() / "inputs"))
+    group = dict(group, task=task, cluster_id=environment_id(task))
     base = work / "experiment" / "new job"
     request = dict(
         work_dir=str(work),
@@ -294,18 +332,24 @@ def test_remote_helper_runs_as_sent_without_shell_expansion(tmp_path, monkeypatc
         )
 
 
-def test_remote_input_inventory_is_complete_and_confined(tmp_path, fleet):
+def test_remote_input_inventory_is_complete_and_confined(tmp_path, fleet, monkeypatch):
     task, group = fleet
-    root = tmp_path.resolve()
-    (root / "output").mkdir()
+    storage = tmp_path.resolve() / "storage"
+    monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", str(storage))
+    root = storage / "inputs"
+    root.mkdir(parents=True)
+    (storage / "output").mkdir()
+    task["execution"].update(inputs_dir=str(root), work_dir=str(storage / "output"))
+    task["framework"]["root"] = str(tmp_path.resolve() / "runtime")
+    group = dict(group, task=task, cluster_id=environment_id(task))
     req = dict(
-        transport.input_fields(task),
-        inputs=str(root),
-        entrypoint=str(SOURCE),
-        framework_root=str(SOURCE.parent),
+        framework_adapter(task).input_fields(task),
         action="inputs",
-        work_dir=str(root / "output"),
+        work_dir=task["execution"]["work_dir"],
     )
+    entry = Path(req["entrypoint"])
+    entry.parent.mkdir(parents=True)
+    entry.write_text("# test-only training entry")
     model = root / "model"
     model.mkdir()
     for name in ("tokenizer_config.json", "tokenizer.json"):
@@ -321,9 +365,25 @@ def test_remote_input_inventory_is_complete_and_confined(tmp_path, fleet):
 
     def inventory():
         (root / "blend.json").write_text(json.dumps(blend))
-        return node.serve(req)
+        return node.serve(req, inspect_inputs=megatron_inputs.inputs)
 
-    assert len(inventory()["sources"]) == 2
+    def local(host, script, timeout):
+        assert "def inputs(" in script
+        body = script.split("<<'TRAINING_RSI'\n")[1].rsplit("\nTRAINING_RSI", 1)[0]
+        return subprocess.run(
+            [sys.executable, "-I", "-B", "-"],
+            input=body,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+
+    monkeypatch.setattr(pool, "ssh", local)
+    expected = inventory()
+    assert len(expected["sources"]) == 2
+    assert transport.remote(group, 0, req) == expected
+    with pytest.raises(ValueError, match="unexpected input"):
+        transport.remote(group, 0, dict(req, entrypoint=str(SOURCE)))
     blend["complete"] = False
     with pytest.raises(ValueError, match="complete mixed"):
         inventory()
@@ -337,7 +397,7 @@ def test_remote_input_inventory_is_complete_and_confined(tmp_path, fleet):
     assert len(inventory()["sources"]) == 1
     blend["sources"].append(original)
     with pytest.raises(ValueError, match="outside"):
-        node.serve(dict(req, framework_root=str(root)))
+        node.serve(dict(req, framework_root=str(root)), inspect_inputs=megatron_inputs.inputs)
     (root / "link").symlink_to(model)
     for path in ("link", "../model", str(model)):
         blend["tokenizer"] = path
@@ -358,9 +418,9 @@ def test_busy_fleet_reprobes_then_pins_without_changing_mode(tmp_path, monkeypat
     monkeypatch.setattr(time, "sleep", delays.append)
     with closing(State(tmp_path / "search", task)) as state:
         ctl = Tools(state)
-        assert ctl.h100_facts() == group
+        assert ctl.discover() == group
         assert delays == [5]
-        assert ctl.h100_facts() == group
+        assert ctl.discover() == group
         assert delays == [5]
 
 
@@ -371,7 +431,8 @@ def test_busy_fleet_reprobes_then_pins_without_changing_mode(tmp_path, monkeypat
         ("update", {"load": "/history"}),
         ("search", {"layouts": [{"tp": 2}]}),
         ("cluster", {"template": "old.yaml"}),
-        ("cluster", {"origin_id": "old"}),
+        ("execution", {"origin_id": "old"}),
+        ("execution", {"reproduce_nodes": ["10.0.0.1"]}),
         ("search", {"sources": {"past": {"source": "../past.py"}}}),
     ],
 )
@@ -391,6 +452,10 @@ def test_duplicate_submit_and_wrong_exit_ticket(tmp_path, monkeypatch):
     root = workspace / "experiment" / "run"
     root.mkdir(parents=True)
     (root / "ready").write_text("ticket")
+    files = ["node.py", "training_entry.py", "control.json", "launch.json", "hostfile"]
+    for name in files:
+        (root / name).write_text("original")
+    hashes = {name: node.fingerprint(root / name) for name in files}
     calls = []
     monkeypatch.setattr(node.subprocess, "Popen", lambda *a, **kw: calls.append(a))
     request = dict(
@@ -398,11 +463,17 @@ def test_duplicate_submit_and_wrong_exit_ticket(tmp_path, monkeypatch):
         node=0,
         ticket="ticket",
         action="submit",
+        hashes=hashes,
         work_dir=str(workspace),
         origin_id="experiment",
         world_size=6,
-        gpus_per_node=2,
+        devices_per_node=2,
     )
+    (root / "training_entry.py").write_text("changed")
+    with pytest.raises(ValueError, match="prepared job changed"):
+        node.serve(request)
+    assert not calls and not (root / "node0").exists()
+    (root / "training_entry.py").write_text("original")
     assert node.serve(request)["status"] == "submitted"
     assert node.serve(request)["status"] == "unknown"
     assert len(calls) == 1
@@ -416,7 +487,7 @@ def test_preflight_only_and_cold_start(tmp_path, monkeypatch, fleet, capsys):
 
     def remote(group, i, req):
         assert req["action"] == "inputs"
-        return dict(tokenizer="model", sources=[dict(prefix=x, weight=1) for x in ("a", "b")])
+        return inventory_sample()
 
     monkeypatch.setattr(transport, "remote", remote)
     assert cli.main(["preflight", str(SOURCE), "--root", str(tmp_path / "probe")]) == 0

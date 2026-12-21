@@ -29,10 +29,11 @@ def task():
 
 
 @pytest.fixture
-def h100(task):
-    task["cluster"].update(
-        backend="h100_ssh", world_size=32, capacity_gib=[80] * 32, bf16_peak_tflops_per_gpu=989.4
-    )
+def remote(task):
+    task["cluster"].update(world_size=32, devices_per_node=8, capacity_gib=[80] * 32)
+    task["hardware"] = dict(type="cuda", model="NVIDIA H100", bf16_peak_tflops_per_device=989.4)
+    task["execution"] = dict(type="ssh_docker")
+    task["framework"] = dict(type="megatron")
     task["model"]["seq_length"] = 32768
     task["update"]["global_batch_size"] = 256
     task.pop("replay")
@@ -40,8 +41,8 @@ def h100(task):
 
 
 @pytest.fixture
-def plan(h100):
-    return make_plan(h100, check_layout(h100, {}))
+def plan(remote):
+    return make_plan(remote, check_layout(remote, {}))
 
 
 def receipt(task, plan, kind):
@@ -146,8 +147,8 @@ def test_incomplete_trusted_reference_blocks_comparison(task, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("kind", ["retest", "reproduce"])
-def test_h100_one_operation_cannot_create_a_formal_reference(
-    h100, plan, tmp_path, monkeypatch, kind
+def test_remote_one_operation_cannot_create_a_formal_reference(
+    remote, plan, tmp_path, monkeypatch, kind
 ):
     launches = []
 
@@ -155,7 +156,7 @@ def test_h100_one_operation_cannot_create_a_formal_reference(
         launches.append((kind, reference))
         return dict(run_id=key, valid=True, plan_id=version["plan_id"])
 
-    with closing(State(tmp_path / "run", h100)) as state:
+    with closing(State(tmp_path / "run", remote)) as state:
         state.put("refs", "reference", "screen-only")
         tools = Tools(state)
         monkeypatch.setattr(tools.worker, "execute", execute)
@@ -170,15 +171,15 @@ def test_h100_one_operation_cannot_create_a_formal_reference(
         assert launches == [("reference", "screen-only"), (kind, "trusted")]
 
 
-def test_h100_timing_and_reference(h100, plan):
-    h100["cluster"]["bf16_peak_tflops_per_gpu"] = 500.0
-    short = receipt(h100, plan, "screen_reference")
-    reference = receipt(h100, plan, "reference")
-    validate_run(h100, plan, dict(kind="reference", run_id="reference"), reference, short)
-    row = receipt(h100, plan, "retest")
+def test_remote_timing_and_reference(remote, plan):
+    remote["hardware"]["bf16_peak_tflops_per_device"] = 500.0
+    short = receipt(remote, plan, "screen_reference")
+    reference = receipt(remote, plan, "reference")
+    validate_run(remote, plan, dict(kind="reference", run_id="reference"), reference, short)
+    row = receipt(remote, plan, "retest")
     order = dict(kind="retest", run_id="retest")
     row["updates"][-1]["loss"] += 0.002
-    result = validate_run(h100, plan, order, row, reference)
+    result = validate_run(remote, plan, order, row, reference)
     assert result["window"] == dict(phase="formal", start=71, count=30, elapsed_ms=3000)
     assert result["errors"]["loss"] == pytest.approx(0.002)
     assert result["mean_ms"] == 100  # continuous, drained elapsed time rather than per-step sum
@@ -186,20 +187,20 @@ def test_h100_timing_and_reference(h100, plan):
     assert result["tflops_per_gpu"] == 80.5
     assert result["mfu_pct"] == pytest.approx(80.5 / 500.0 * 100)
     with pytest.raises(ValueError, match="missing_reference"):
-        validate_run(h100, plan, order, row)
+        validate_run(remote, plan, order, row)
     for kind in ("retest", "reproduce"):
         with pytest.raises(ValueError, match="short_reference"):
-            validate_run(h100, plan, dict(order, kind=kind), row, short)
+            validate_run(remote, plan, dict(order, kind=kind), row, short)
     reference["updates"].append(reference["updates"][-1])
     with pytest.raises(ValueError, match="reference_length_mismatch"):
-        validate_run(h100, plan, order, row, reference)
+        validate_run(remote, plan, order, row, reference)
 
 
 @pytest.mark.parametrize("change", ["short", "entry", "devices"])
 def test_independent_mismatch_is_blocked_before_submission(
-    h100, plan, tmp_path, monkeypatch, change
+    remote, plan, tmp_path, monkeypatch, change
 ):
-    reference = receipt(h100, plan, "reference")
+    reference = receipt(remote, plan, "reference")
     devices = list(reference["devices"])
     trusted = reference["entry_id"]
     if change == "short":
@@ -208,13 +209,13 @@ def test_independent_mismatch_is_blocked_before_submission(
         trusted = "different"
     else:
         devices[17] = "GPU-different"
-    with closing(State(tmp_path / "run", h100)) as state:
+    with closing(State(tmp_path / "run", remote)) as state:
         state.put("refs", "independent", plan["plan_id"])
         state.put("refs", "reference", "reference")
         state.put("references", "reference", reference)
         state.put("facts", "cluster", dict(devices=devices, inventory={"entry": trusted}))
         tools = Tools(state)
-        monkeypatch.setattr(tools, "h100_facts", lambda: None)
+        monkeypatch.setattr(tools, "discover", lambda: None)
         outcome = tools.independent()["outcome"]
         assert outcome == ("blocked_reference" if change == "short" else "blocked_reproduction")
         assert not state.rows("orders")
@@ -236,41 +237,41 @@ def test_independent_mismatch_is_blocked_before_submission(
         (lambda r: r["window"].update(start=70), "window_mismatch"),
     ],
 )
-def test_h100_rejects_incomparable_updates(h100, plan, mutate, reason):
-    reference = receipt(h100, plan, "reference")
-    row = receipt(h100, plan, "retest")
+def test_remote_rejects_incomparable_updates(remote, plan, mutate, reason):
+    reference = receipt(remote, plan, "reference")
+    row = receipt(remote, plan, "retest")
     mutate(row)
     with pytest.raises(ValueError, match=reason):
-        validate_run(h100, plan, dict(kind="retest", run_id="retest"), row, reference)
+        validate_run(remote, plan, dict(kind="retest", run_id="retest"), row, reference)
 
 
-def test_profile_identity_without_timing(h100, plan):
-    row = receipt(h100, plan, "profile")
-    reference = receipt(h100, plan, "screen_reference")
+def test_profile_identity_without_timing(remote, plan):
+    row = receipt(remote, plan, "profile")
+    reference = receipt(remote, plan, "screen_reference")
     order = dict(kind="profile", run_id="profile", capture={"global_ranks": [0, 16]})
     row.update(profiler=True, captured_ranks=[0, 16], trace={"events": [1]})
     row.pop("window")
-    result = validate_run(h100, plan, order, row, reference)
+    result = validate_run(remote, plan, order, row, reference)
     assert result["trace"] == row["trace"]
     assert not {"mean_ms", "tokens_s", "mfu_pct", "window"}.intersection(result)
     row["updates"][-1]["mask_id"] = "other"
     with pytest.raises(ValueError, match="mask_id_mismatch"):
-        validate_run(h100, plan, order, row, reference)
+        validate_run(remote, plan, order, row, reference)
     row.update(entry_id="other")
     with pytest.raises(ValueError, match="entry_id_mismatch"):
-        validate_run(h100, plan, order, row, reference)
+        validate_run(remote, plan, order, row, reference)
 
 
-def test_mixing_short_and_formal_retests_rejected(h100, plan):
-    reference = receipt(h100, plan, "reference")
+def test_mixing_short_and_formal_retests_rejected(remote, plan):
+    reference = receipt(remote, plan, "reference")
     pairs = []
-    for i in range(h100["measurement"]["pairs"]):
+    for i in range(remote["measurement"]["pairs"]):
         pair = []
         for arm in "AB":
             key = "baseline_tie" if i == 1 else "delivery"
-            row = receipt(h100, plan, key)
+            row = receipt(remote, plan, key)
             order = dict(kind="retest", purpose=key, run_id=key)
-            metrics = validate_run(h100, plan, order, row, reference)
+            metrics = validate_run(remote, plan, order, row, reference)
             pair.append(
                 dict(
                     metrics,
@@ -285,16 +286,16 @@ def test_mixing_short_and_formal_retests_rejected(h100, plan):
             )
         pairs.append(pair)
     with pytest.raises(ValueError, match="incompatible_measurements"):
-        compare(pairs, h100["measurement"])
+        compare(pairs, remote["measurement"])
 
 
-def test_h100_export_binds_formal_reference_and_group(tmp_path, h100, plan):
+def test_remote_export_binds_formal_reference_and_group(tmp_path, remote, plan):
     out = tmp_path / "out"
-    with closing(State(tmp_path / "run", h100)) as state:
+    with closing(State(tmp_path / "run", remote)) as state:
         worker = ExperimentWorker(state)
         state.put("plans", plan["plan_id"], plan)
         nodes = [f"node-{i}" for i in range(4)]
-        facts = dict(nodes=nodes, devices=receipt(h100, plan, "reference")["devices"])
+        facts = dict(nodes=nodes, devices=receipt(remote, plan, "reference")["devices"])
         state.put("facts", "cluster", facts)
         for kind, rid in [
             ("screen_reference", None),
@@ -302,7 +303,7 @@ def test_h100_export_binds_formal_reference_and_group(tmp_path, h100, plan):
             ("reproduce", "reference"),
             ("trial", "screen_reference"),
         ]:
-            row = receipt(h100, plan, kind)
+            row = receipt(remote, plan, kind)
             if kind == "trial":
                 row["updates"].pop()
             publish(state.root / "runs" / kind / "receipt.json", row)
@@ -331,6 +332,6 @@ def test_h100_export_binds_formal_reference_and_group(tmp_path, h100, plan):
     folder = out / "reproduce"
     assert read(folder / "reference.json")["run_id"] == "reference"
     task = read(folder / "task.json")
-    assert task["cluster"]["reproduce_nodes"] == nodes
-    assert "reproduce_nodes" not in h100["cluster"]
+    assert task["execution"]["reproduce_nodes"] == nodes
+    assert "reproduce_nodes" not in remote["execution"]
     assert read(folder / "checksums.json")["task"] == digest(task)

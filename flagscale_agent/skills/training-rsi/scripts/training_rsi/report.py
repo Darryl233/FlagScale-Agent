@@ -8,6 +8,7 @@ from pathlib import Path
 
 import yaml
 
+from .environment import execution_spec, framework_adapter
 from .state import digest, encode, publish, read
 from .task import require
 from .verify import measurement_for
@@ -47,13 +48,13 @@ def _reference(state, rid):
 
 def _reproduction_task(state, reference):
     task = state.task
-    if task["cluster"]["backend"] != "h100_ssh":
+    if not execution_spec(task).pinned:
         return task
     facts = state.get("facts", "cluster")
     require(facts and facts["devices"] == reference["devices"], "devices_mismatch")
-    origin_id = task["cluster"].get("origin_id") or state.get("refs", "experiment_id")
+    origin_id = task["execution"].get("origin_id") or state.get("refs", "experiment_id")
     return dict(
-        task, cluster=dict(task["cluster"], reproduce_nodes=facts["nodes"], origin_id=origin_id)
+        task, execution=dict(task["execution"], reproduce_nodes=facts["nodes"], origin_id=origin_id)
     )
 
 
@@ -70,13 +71,14 @@ def export(state, out: Path):
         formal_ref = formal_ref or screen_ref
     reference = _reference(state, formal_ref) if status["best"] else None
     reproduction = _reproduction_task(state, reference) if reference else None
+    framework = framework_adapter(state.task)
     identities = {}
     for run in runs:
         src = state.root / "runs" / run["run_id"] / "receipt.json"
         receipt = read(src)
         require(digest(receipt) == run["receipt_digest"], f"receipt changed: {src}")
         if run["valid"]:
-            keys = ("devices", "environment", "initial_id", "entry_id", "tokenizer_id")
+            keys = ("devices", "environment", "initial_id", *framework.IDENTITY_FIELDS)
             identities[run["run_id"]] = {k: receipt[k] for k in keys if k in receipt}
     out.mkdir(parents=True)
     history = out / "history"
@@ -106,16 +108,12 @@ def export(state, out: Path):
                 shutil.copyfile(folder / filename, dest / filename)
         for record in [*folder.glob("rank_*.json"), *folder.glob("job/runs/*/validation.json")]:
             shutil.copyfile(record, dest / record.name)
-    backend = status["backend"]
-    sim = backend == "replay"
-    label = {
-        "replay": "SIMULATION / 离线回放",
-        "ascend_pair": state.task["cluster"].get("platform", "Ascend"),
-        "h100_ssh": "NVIDIA H100",
-    }[backend]
+    sim = execution_spec(state.task).simulated
+    label = "SIMULATION / 离线回放" if sim else state.task["hardware"]["model"]
     metrics = dict(
         status,
         platform=label,
+        observed_model=(state.get("facts", "cluster") or {}).get("observed_model"),
         world_size=state.task["cluster"]["world_size"],
         workload_id=state.task["workload_id"],
         windows={k: measurement_for(state.task, k) for k in ("screen", "retest")},
@@ -142,7 +140,7 @@ def export(state, out: Path):
                     "mean_ms",
                     "within_run_sd_ms",
                     "tokens_s",
-                    "tflops_per_gpu",
+                    framework.THROUGHPUT,
                     "mfu_pct",
                     "peak_gib",
                     "capacity_gib",
@@ -170,12 +168,12 @@ def export(state, out: Path):
     ]
     if sim:
         lines.extend(["以下数据由合成样例产生，不能用于判断硬件性能。", ""])
-    if backend == "h100_ssh":
-        peak = state.task["cluster"]["bf16_peak_tflops_per_gpu"]
-        metrics["bf16_peak_tflops_per_gpu"] = peak
+    if framework.THROUGHPUT:
+        peak = state.task["hardware"]["bf16_peak_tflops_per_device"]
+        metrics["bf16_peak_tflops_per_device"] = peak
         lines.extend(
             [
-                f"MFU 按计时窗口内的 Megatron 单卡 TFLOP/s 均值除以 {peak} 计算。",
+                f"MFU 按计时窗口内的单卡 TFLOP/s 均值除以 {peak} 计算。",
                 "",
             ]
         )

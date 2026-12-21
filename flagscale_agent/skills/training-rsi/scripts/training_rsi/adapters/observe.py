@@ -81,7 +81,7 @@ def install(frame, target, control):
 
     ns = frame.f_globals
     args = get_args()
-    device = torch.npu
+    device = getattr(torch, control["device_api"])
     rank = dist.get_rank()
     orig = ns["train_step"]
     fields = [

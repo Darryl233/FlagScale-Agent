@@ -65,7 +65,7 @@ class OfflineReplay:
     def __init__(self, state):
         self.state = state
         self.task = state.task
-        require(self.task["cluster"]["backend"] == "replay", "offline fixtures require replay")
+        require(self.task["execution"]["type"] == "replay", "offline fixtures require replay")
         self.executor = Tools(state)
         self.search = self.task["search"]
         self.pair_cost = 2 * self.task["measurement"]["pairs"]
@@ -382,10 +382,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         # Reject a live task before resolving any launcher or container-specific files.
-        backend = load_yaml(args.task)["cluster"].get("backend")
-        require(backend in (None, "replay"), "offline fixtures require replay")
+        execution = load_yaml(args.task).get("execution", {}).get("type")
+        require(execution == "replay", "offline fixtures require replay")
         task = load_task(args.task)
-        require(task["cluster"]["backend"] == "replay", "offline fixtures require replay")
+        require(task["execution"]["type"] == "replay", "offline fixtures require replay")
         resume = (args.root / "state.sqlite").exists()
         with closing(State(args.root, None if resume else task)) as state:
             require(digest(state.task) == digest(task), "different replay fixture at this root")

@@ -1,4 +1,4 @@
-"""Standalone container helper. The Mac sends only a typed operation, never model credentials."""
+"""Container-side process supervision for one authorized training run."""
 
 import ctypes
 import hashlib
@@ -9,6 +9,17 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+JOB_FILES = {
+    "node.py",
+    "training_entry.py",
+    "launch.json",
+    "control.json",
+    "hostfile",
+    "observe.py",
+    "device_observe.py",
+    "variant.py",
+}
 
 
 def fingerprint(path):
@@ -35,59 +46,14 @@ def inside(root, name):
     return path
 
 
-def inputs(req):
-    root = Path(req["inputs"])
-    framework = Path(req["framework_root"])
-    entry = Path(req["entrypoint"])
-    if (
-        not root.is_absolute()
-        or root.resolve() != root
-        or not framework.is_absolute()
-        or framework.resolve() != framework
-        or not entry.is_relative_to(framework)
-        or entry.resolve() != entry
-        or not entry.is_file()
-    ):
-        raise ValueError("input or entrypoint outside the authorized roots")
-    blend = json.loads(inside(root, req["manifest"]).read_text())
-    sources = blend["sources"]
-    minimum = req.get("min_sources", 1)
-    if (
-        type(minimum) is not int
-        or minimum < 1
-        or blend.get("complete") is not True
-        or len(sources) < minimum
-    ):
-        raise ValueError("complete mixed corpus manifest required")
-    tokenizer = inside(root, blend["tokenizer"])
-    files = {
-        name: fingerprint(inside(tokenizer, name))
-        for name in ("config.json", "tokenizer.json", "tokenizer_config.json")
-    }
-    config = json.loads((tokenizer / "config.json").read_text())
-    model = config.get("text_config", config)
-    for field in ("hidden_size", "num_attention_heads", "num_experts", "vocab_size"):
-        if field in req["model"] and model.get(field) != req["model"][field]:
-            raise ValueError("model definition mismatch: " + field)
-    if model["num_hidden_layers"] != req["model"]["num_layers"]:
-        raise ValueError("model layer count mismatch")
-    data = []
-    for source in sources:
-        prefix = source["prefix"]
-        sizes = []
-        for suffix in (".idx", ".bin"):
-            p = inside(root, prefix + suffix)
-            if not p.is_file() or not os.access(p, os.R_OK) or not p.stat().st_size:
-                raise ValueError("missing indexed dataset")
-            sizes.append([p.stat().st_size, p.stat().st_mtime_ns])
-        data.append({"prefix": prefix, "weight": source["weight"], "files": sizes})
-    return dict(
-        sources=data,
-        tokenizer=blend["tokenizer"],
-        files=files,
-        entry=fingerprint(entry),
-        manifest=fingerprint(root / req["manifest"]),
-    )
+def verify_bundle(base, hashes):
+    required = {"node.py", "training_entry.py", "launch.json", "control.json", "hostfile"}
+    if not required <= hashes.keys() <= JOB_FILES:
+        raise ValueError("unexpected job bundle")
+    for name, sha in hashes.items():
+        path = inside(base, name)
+        if not path.is_file() or path.stat().st_nlink != 1 or fingerprint(path) != sha:
+            raise ValueError("prepared job changed")
 
 
 def proc_start(pid):
@@ -140,17 +106,27 @@ def workspace(path, origin, *, claim=False):
     if not any(root.iterdir()):
         if not claim:
             return
+        if not isinstance(origin, str) or not origin:
+            raise ValueError("missing workspace owner")
         with owner.open("x") as f:
             f.write(origin)
-    if not origin or not owner.is_file() or owner.is_symlink() or owner.read_text() != origin:
+    if (
+        not origin
+        or owner.is_symlink()
+        or not owner.is_file()
+        or owner.stat().st_nlink != 1
+        or owner.read_text() != origin
+    ):
         raise ValueError("remote output is not an empty or matching TrainingRSI workspace")
 
 
-def serve(req):
+def serve(req, *, inspect_inputs=None):
     operation = req["action"]
+    if operation in ("inputs", "check") and inspect_inputs is None:
+        raise ValueError("missing inventory probe")
     if operation == "inputs":
         workspace(req["work_dir"], req.get("origin_id"))
-        return inputs(req)
+        return inspect_inputs(req, fingerprint=fingerprint, inside=inside)
     base = Path(req["base"])
     ticket = req["ticket"]
     if not ticket or base.resolve() != base or base.parent.parent != Path(req["work_dir"]):
@@ -164,8 +140,16 @@ def serve(req):
             if ready.read_text() != ticket:
                 raise ValueError("foreign experiment")
             return {"ticket": ticket}
+        if not req["files"].keys() <= JOB_FILES:
+            raise ValueError("job file outside allowed set")
         for name, content in req["files"].items():
-            inside(base, name).write_text(content)
+            path = inside(base, name)
+            if path.exists():
+                if not path.is_file() or path.stat().st_nlink != 1 or path.read_text() != content:
+                    raise ValueError("existing job file changed")
+            else:
+                with path.open("x") as stream:
+                    stream.write(content)
         with socket.socket() as sock:
             sock.bind((req["master"], req["port"]))
         with ready.open("x") as marker:
@@ -174,7 +158,7 @@ def serve(req):
     if ready.read_text() != ticket:
         raise ValueError("shared path or ticket mismatch")
     node = req["node"]
-    width, world = req["gpus_per_node"], req["world_size"]
+    width, world = req["devices_per_node"], req["world_size"]
     if (
         type(node) is not int
         or type(width) is not int
@@ -186,20 +170,22 @@ def serve(req):
         raise ValueError("unexpected node index or device count")
     folder = inside(base, f"node{node}")
     if operation == "check":
-        if inputs(req) != req["inventory"]:
+        if inspect_inputs(req, fingerprint=fingerprint, inside=inside) != req["inventory"]:
             raise ValueError("frozen input changed")
-        for name, sha in req["hashes"].items():
-            if fingerprint(inside(base, name)) != sha:
-                raise ValueError("prepared job changed")
+        verify_bundle(base, req["hashes"])
         return {"ticket": ticket}
     if operation == "submit":
+        if folder.exists():
+            return node_status(folder, ticket)
+        # Recheck after the group-wide preparation and before any code runs.
+        verify_bundle(base, req["hashes"])
         try:
             folder.mkdir()
         except FileExistsError:
             return node_status(folder, ticket)
-        with (folder / "supervisor.log").open("wb") as log:
+        with inside(folder, "supervisor.log").open("xb") as log:
             subprocess.Popen(
-                [sys.executable, "-B", str(base / "node.py"), str(node)],
+                [sys.executable, "-I", "-B", str(inside(base, "node.py")), str(node)],
                 cwd=folder,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
@@ -214,9 +200,10 @@ def serve(req):
         if status["status"] != "finished":
             raise ValueError("not terminal")
         lines, errors = [], []
+        marker = json.loads(inside(base, "launch.json").read_text())["log_marker"].encode()
         with inside(folder, "torchrun.log").open("rb") as f:
             for s in f:
-                if b"elapsed time per iteration" in s:
+                if marker and marker in s:
                     lines.append(s.decode(errors="replace").strip())
                 if b"out of memory" in s.lower() or b"OutOfMemoryError" in s:
                     errors[:1] = [s[:320].decode(errors="replace").strip()]
@@ -233,8 +220,8 @@ def serve(req):
 
 def supervise(node):
     root = Path(__file__).parent
-    job = json.loads((root / "launch.json").read_text())
-    width = job["gpus_per_node"]
+    job = json.loads(inside(root, "launch.json").read_text())
+    width = job["devices_per_node"]
     slots = [line.split() for line in inside(root, "hostfile").read_text().splitlines()]
     if (
         type(width) is not int
@@ -247,11 +234,11 @@ def supervise(node):
     hosts = [row[0] for row in slots]
     if len(set(hosts)) != len(hosts):
         raise ValueError("duplicate host in launch geometry")
-    folder = root / f"node{node}"
+    folder = inside(root, f"node{node}")
     handle = dict(
         pid=os.getpid(),
         start=proc_start(os.getpid()),
-        ticket=(root / "ready").read_text(),
+        ticket=inside(root, "ready").read_text(),
         node=node,
         host=hosts[node],
         started=time.time(),
@@ -286,10 +273,10 @@ def supervise(node):
         f"{hosts[0]}:{job['port']}",
         "--rdzv-id",
         handle["ticket"],
-        str(root / "h100_observe.py"),
+        str(inside(root, "training_entry.py")),
         *job["args"],
     ]
-    with (folder / "torchrun.log").open("wb") as log:
+    with inside(folder, "torchrun.log").open("xb") as log:
         # Linux PR_SET_CHILD_SUBREAPER. If torchrun dies before its ranks, their
         # exit still belongs to this supervisor, even across process groups.
         if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
@@ -299,7 +286,7 @@ def supervise(node):
         )
         handle.update(launcher=p.pid, launcher_start=proc_start(p.pid))
         write(folder / "handle.json", handle)
-        # Lost Mac connections never signal a running job. The supervisor is the
+        # Lost SSH connections never signal a running job. The supervisor is the
         # parent of exactly one launcher and only reports after it has exited.
         rc = p.wait()
         while True:

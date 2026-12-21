@@ -9,6 +9,9 @@ from decimal import Decimal, InvalidOperation
 from ..state import read
 from ..task import require
 
+INTERFACES = {"profile_export"}
+TORCH_DEVICE = "npu"
+
 
 def field(row, *names):
     return next((row[name].strip() for name in names if (row.get(name) or "").strip()), "")

@@ -8,6 +8,7 @@ import uuid
 from statistics import mean
 
 from . import design, layouts
+from .environment import GroupUnavailable, execution_adapter
 from .records import Records, select
 from .runner import BudgetExhausted, ExperimentWorker, Pending
 from .state import Conflict, digest, publish, read
@@ -24,16 +25,7 @@ class Tools(Records):
         """Discover only the resources declared for this task. Never submit training."""
         if not self.state.get("refs", "start"):
             self.state.put("refs", "start", time.time())
-        if self.h100:
-            self.h100_facts()
-        elif not self.state.get("facts", "cluster"):
-            facts = self.task["cluster"]
-            if self.worker.live:
-                from .adapters.ascend_pair import discover
-
-                facts = discover(self.task)
-            self.state.put("facts", "cluster", facts)
-            publish(self.state.root / "facts/cluster.json", facts)
+        self.discover()
         return self.state.status()
 
     def note(self, key, action, **data):
@@ -50,12 +42,12 @@ class Tools(Records):
                 require(reference, "missing formal reference")
         return self.worker.execute(plan, kind, key, reference, **kw)
 
-    def h100_facts(self):
-        from .adapters import h100_pool, h100_ssh
-
-        h100_pool.validate_cluster(self.task["cluster"])
-        if not self.state.get("refs", "experiment_id"):
-            self.state.put("refs", "experiment_id", uuid.uuid4().hex)
+    def discover(self):
+        driver = execution_adapter(self.task)
+        if self.execution.pinned:
+            driver.validate_access(self.task)
+            if not self.state.get("refs", "experiment_id"):
+                self.state.put("refs", "experiment_id", uuid.uuid4().hex)
         # On recovery a busy group may be our own already submitted job.
         facts = self.state.get("facts", "cluster")
         wait = self.search.get("allocation_wait_s", 0)
@@ -65,8 +57,8 @@ class Tools(Records):
         delay = 5
         while not facts:
             try:
-                facts = h100_ssh.discover(self.task, self.state.root)
-            except h100_pool.GroupUnavailable:
+                facts = driver.discover(self.task, self.state.root)
+            except GroupUnavailable:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise
@@ -222,7 +214,7 @@ class Tools(Records):
             self.measurement["warmup_updates"] + self.measurement["timed_updates"]
         ):
             return self.finish(None, "blocked_reference", "missing full reference")
-        if self.h100:
+        if self.execution.pinned:
             facts = self.state.get("facts", "cluster")
             if ref["devices"] != facts["devices"] or ref["entry_id"] != facts["inventory"]["entry"]:
                 return self.finish(None, "blocked_reproduction", "reproduction identity mismatch")
@@ -240,7 +232,7 @@ class Tools(Records):
             "specify all six layout axes",
         )
         require(isinstance(edits, dict) and "patch" not in edits, "unpatched entry required")
-        require(self.h100 or not edits, "this backend screens layouts only")
+        require(self.framework.LAYOUT_EDITS or not edits, "this framework screens layouts only")
         plan = layouts.make_plan(self.task, layouts.check_layout(self.task, layout), edits)
         starts = {p["plan_id"] for p in self.state.rows("plans") if not p["parent_plan_id"]}
         require(len(starts | {plan["plan_id"]}) <= self.search["max_layouts"], "layout limit")
@@ -329,8 +321,7 @@ class Tools(Records):
             self.state.put("refs", slot, row["run_id"])
         return self._summary(row)
 
-    @staticmethod
-    def _summary(row):
+    def _summary(self, row):
         return select(
             row,
             "run_id",
@@ -348,7 +339,7 @@ class Tools(Records):
             "device_seconds",
             "tokens_s",
             "mfu_pct",
-            "tflops_per_gpu",
+            self.framework.THROUGHPUT,
             "capture",
         )
 

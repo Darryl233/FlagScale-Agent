@@ -2,7 +2,7 @@
 
 Install the observers at Megatron train() so the FlagScale entrypoint controls
 framework imports. Observe CPU batches before broadcast and shard parameters
-before the first update. Only explicit capture runs enable the CUDA profiler.
+before the first update. Only explicit capture runs enable the device profiler.
 """
 
 from __future__ import annotations
@@ -11,22 +11,20 @@ import functools
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import re
 import runpy
 import socket
 import sys
 import time
-import uuid
 from contextlib import ExitStack
 from enum import Enum
 from pathlib import Path
 
 if __package__:
-    from .observe import Overlay, file_hash, model_hash
+    from .observe import Overlay, file_hash, loaded_patch, model_hash, write_rank
 else:
-    from observe import Overlay, file_hash, model_hash
+    from observe import Overlay, file_hash, loaded_patch, model_hash, write_rank
 
 
 def check(ok, message):
@@ -51,6 +49,7 @@ def training_entry(control):
         and target.resolve(strict=True) == target,
         "bad training entrypoint",
     )
+    check(file_hash(target) == control["entry_sha256"], "training entrypoint digest mismatch")
     if "patch" in control:
         patch = control["patch"]["module"]
         check(patch != module and not module.startswith(patch + "."), "cannot patch training entry")
@@ -113,14 +112,6 @@ def tokenizer_info(tokenizer):
     return info
 
 
-def gpu_uuid(props):
-    value = getattr(props, "uuid", None)
-    check(value is not None, "cannot verify the physical CUDA device UUID")
-    if isinstance(value, (bytes, bytearray, memoryview, list, tuple)) and len(value) == 16:
-        return "GPU-" + str(uuid.UUID(bytes=bytes(value)))
-    return "GPU-" + str(uuid.UUID(str(value).removeprefix("GPU-")))
-
-
 def effective_value(value, torch):
     if isinstance(value, Enum):
         return value.name
@@ -153,24 +144,7 @@ def capture_window(control, rank, world):
     return range(skip, skip + steps) if rank in ranks else range(0)
 
 
-def hotspots(events):
-    """Sum raw CUDA event durations, excluding overlapping CPU dispatch events."""
-    totals = {}
-    for event in events:
-        if str(event.device_type).split(".")[-1] != "CUDA":
-            continue
-        ms = float(event.device_time_total) / 1000
-        if ms <= 0 or not math.isfinite(ms):
-            continue
-        name = str(event.name)
-        row = totals.setdefault(name, dict(name=name, sum_ms=0.0, calls=0))
-        row["calls"] += 1
-        row["sum_ms"] += ms
-    check(totals, "no CUDA kernel events in captured step")
-    return sorted(totals.values(), key=lambda r: -r["sum_ms"])[:40]
-
-
-def install(frame, target, control, stack):
+def install(frame, target, control, stack, observer):
     import torch
     import torch.distributed as dist
     from megatron.core import parallel_state
@@ -183,45 +157,26 @@ def install(frame, target, control, stack):
     check(args.train_iters == control["count"], "unexpected training length")
     ns = frame.f_globals
     orig = ns["train_step"]
-    device = torch.cuda
+    device = observer(torch)
     rank, world = dist.get_rank(), dist.get_world_size()
     selected = capture_window(control, rank, world)
-    props = device.get_device_properties(device.current_device())
     tokenizer = tokenizer_info(get_tokenizer())
-    env = control.get("env", {})
-    # Standalone deployment: never turn the observer into an arbitrary getter
-    # for the container's environment. Mirror the supported execution controls.
-    check(
-        set(env)
-        <= {
-            "NCCL_IB_HCA",
-            "NCCL_PROTO",
-            "NCCL_MIN_NCHANNELS",
-            "NCCL_MAX_NCHANNELS",
-            "NCCL_IB_QPS_PER_CONNECTION",
-            "OMP_NUM_THREADS",
-            "CUDA_DEVICE_MAX_CONNECTIONS",
-        },
-        "unsupported environment field",
-    )
     rec = dict(
         rank=rank,
         world=world,
         host=socket.gethostname(),
-        device=device.current_device(),
-        uuid=gpu_uuid(props),
         dp_rank=parallel_state.get_data_parallel_rank(),
         initial=model_hash(frame.f_locals["model"], torch),
         framework=str(torch.__version__),
         source={str(path): file_hash(path) for path in (target, Path(ns["__file__"]).resolve())},
         effective={key: effective_value(getattr(args, key), torch) for key in control["fields"]},
-        env={key: os.environ.get(key) for key in env},
+        env=device.environment(control.get("env", {})),
         tokenizer=tokenizer,
         tokenizer_id=hashlib.sha256(json.dumps(tokenizer, sort_keys=True).encode()).hexdigest(),
-        capacity_gib=props.total_memory / 2**30,
         consumed=[],
         batches=[],
         profiler=bool(selected),
+        **device.identity(),
     )
     check(rec["initial"] != hashlib.sha256().hexdigest(), "no parameters to fingerprint")
     # Fail on unsupported attribute representations before consuming a training batch.
@@ -229,10 +184,7 @@ def install(frame, target, control, stack):
     if selected:
         rec["profile"] = dict(rank=rank, steps=[])
     if control.get("patch"):
-        patch = control["patch"]
-        loaded = sys.modules[patch["module"]]
-        rec["loaded_sha256"] = file_hash(loaded.__file__)
-        check(rec["loaded_sha256"] == patch["patched_sha256"], "patch not loaded")
+        rec["loaded_sha256"] = loaded_patch(control["patch"])
 
     fetched = []
     fetch = _MapDatasetFetcher.fetch
@@ -257,17 +209,13 @@ def install(frame, target, control, stack):
         if i == control["warmup"]:
             rec["start_ns"] = sync()
         if i in selected:
-            device.synchronize()
-            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-                result = orig(*a, **kw)
-                device.synchronize()
-            rec["profile"]["steps"].append(dict(step=i + 1, hotspots=hotspots(prof.events())))
+            result, events = device.profile_step(orig, *a, **kw)
+            rec["profile"]["steps"].append(dict(step=i + 1, hotspots=events))
         else:
             result = orig(*a, **kw)
         if i + 1 == control["count"]:
             rec["elapsed_ms"] = (sync() - rec["start_ns"]) / 1e6
-            rec["peak_gib"] = device.max_memory_allocated() / 2**30
-            rec["reserved_gib"] = device.max_memory_reserved() / 2**30
+            rec.update(device.peaks())
         rec["batches"].append(fetched.copy())
         return result
 
@@ -279,6 +227,10 @@ def install(frame, target, control, stack):
 
 
 def main():
+    # deployment() places this trusted adapter beside the entry script. Import
+    # before adding the framework to sys.path to avoid resolving a namesake.
+    from device_observe import DeviceObserver
+
     folder = Path(__file__).resolve().parent
     control = json.loads((folder / "control.json").read_text())
     root, module, target = training_entry(control)
@@ -298,7 +250,7 @@ def main():
                 in ("megatron.training.training", "flagscale.train.megatron.training")
             ):
                 sys.setprofile(None)
-                rec = install(frame, target, control, stack)
+                rec = install(frame, target, control, stack, DeviceObserver)
 
         if control.get("patch"):
             overlay = Overlay(control["patch"], folder / "variant.py")
@@ -321,10 +273,7 @@ def main():
                 raise
     check(rec is not None, "Megatron train() not reached")
     check(len(rec["batches"]) == control["count"], "incomplete training updates")
-    output = folder / f"rank_{rec['rank']}.json"
-    tmp = output.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rec, allow_nan=False))
-    tmp.replace(output)
+    write_rank(rec)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import yaml
 
+from .environment import check_protocol, execution_adapter
 from .isolation import evidence_file
 from .operations import Tools
 from .records import Records
@@ -49,7 +50,7 @@ def reproduce(folder, root):
 
 
 def fresh_root(task, root):
-    if task["cluster"]["backend"] == "h100_ssh":
+    if check_protocol(task).pinned:
         require(
             not root.exists() or (root.is_dir() and not any(root.iterdir())),
             "cold start needs an empty experiment directory; use resume for a previous order",
@@ -79,22 +80,21 @@ def invoke(args):
         task = load_task(args.source)
         fresh_root(task, args.root)
         if cmd == "preflight":
-            from .adapters import h100_ssh
-
-            require(task["cluster"]["backend"] == "h100_ssh", "preflight requires h100_ssh")
-            facts = h100_ssh.discover(task, args.root)
-            return dict(
-                nodes=facts["nodes"],
-                device_count=len(facts["devices"]),
-                sources=len(facts["inventory"]["sources"]),
-                input_id=digest(facts["inventory"]),
-                submitted=False,
+            require(
+                check_protocol(task).pinned,
+                "preflight requires an execution adapter with resource discovery",
             )
+            return execution_adapter(task).preflight(task, args.root)
         with closing(State(args.root, task)) as state, state.writer():
             return Tools(state).initialize()
     with closing(State(args.root)) as state:
         if cmd == "status":
-            return dict(state.status(), unfinished=[r["id"] for r in Tools(state).unfinished()])
+            done = {row["id"] for row in state.rows("turns")}
+            return dict(
+                state.status(),
+                unfinished=[r["id"] for r in state.rows("requests") if r["id"] not in done],
+            )
+        check_protocol(state.task)
         if cmd == "snapshot":
             job = payload(args, state)
             job.setdefault("role", "coordinator")

@@ -5,31 +5,48 @@ from __future__ import annotations
 import subprocess
 import sys
 from copy import deepcopy
-from pathlib import PurePosixPath
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 import pytest
 from training_rsi import layouts, verify
-from training_rsi.adapters import h100_training as training
+from training_rsi.adapters import megatron as training
 from training_rsi.state import digest
 
 INPUTS = "/fixtures/inputs"
 RUN = PurePosixPath("/fixtures/work/test")
 
 
-def build(kind="screen_reference", recompute="full", *, world=32, gpus=8, dense=False):
+def build(kind="screen_reference", recompute="full", *, world=32, width=8, dense=False):
     task = dict(
+        schema_version=2,
         workload_id="workload",
+        hardware=dict(
+            type="cuda",
+            model="NVIDIA H200",
+            bf16_peak_tflops_per_device=990.0,
+            require_nvlink=True,
+            require_rdma=True,
+        ),
         cluster=dict(
-            backend="h100_ssh",
-            inputs_dir=INPUTS,
             world_size=world,
-            gpus_per_node=gpus,
-            bf16_peak_tflops_per_gpu=989.4,
-            framework_root="/opt/FlagScale",
+            devices_per_node=width,
+            hosts=[f"192.0.2.{i}" for i in range(1, world // width + 1)],
+            capacity_gib=[141] * world,
+        ),
+        framework=dict(
+            type="megatron",
+            root="/opt/FlagScale",
             entry_module="flagscale.train.megatron.train_text",
+        ),
+        execution=dict(
+            type="ssh_docker",
+            inputs_dir=INPUTS,
+            work_dir="/fixtures/work",
+            python="/opt/env/bin/python",
             image_id="sha256:" + "a" * 64,
-            capacity_gib=[80] * world,
+            container="fixture",
         ),
         model=dict(
             precision="bf16",
@@ -77,8 +94,8 @@ def build(kind="screen_reference", recompute="full", *, world=32, gpus=8, dense=
         )
         task["data"] = dict(manifest="tokens.json", tokenizer_type="HFTokenizerFS")
         task["update"] = dict(global_batch_size=256, optimizer="sgd", lr=1e-3)
-        task["cluster"].update(
-            framework_root="/srv/flag", entry_module="flagscale.train.megatron.train_dense"
+        task["framework"].update(
+            root="/srv/flag", entry_module="flagscale.train.megatron.train_dense"
         )
     layout = layouts.check_layout(task, dict(tp=2, pp=1, cp=1, ep=1 if dense else 4, etp=2, mbs=2))
     edits = dict(
@@ -91,14 +108,14 @@ def build(kind="screen_reference", recompute="full", *, world=32, gpus=8, dense=
     inventory = dict(
         sources=[dict(prefix="a/data", weight=0.4), dict(prefix="b/text", weight=0.6)],
         tokenizer="tokenizer",
-        entry="entry-fingerprint",
+        entry=sha256(b"trusted training entry").hexdigest(),
         files={"tokenizer.json": "tokenizer-file"},
     )
     if dense:
         inventory["sources"] = [dict(prefix="single/data", weight=1)]
     group = dict(
         devices=[f"GPU-{UUID(int=r)}" for r in range(world)],
-        nodes=[f"192.0.2.{i}" for i in range(1, world // gpus + 1)],
+        nodes=list(task["cluster"]["hosts"]),
         inventory=inventory,
     )
     window = (
@@ -108,7 +125,7 @@ def build(kind="screen_reference", recompute="full", *, world=32, gpus=8, dense=
     )
     order = dict(run_id=f"test-{kind}", kind=kind, devices=group["devices"], measurement=window)
     if kind == "profile":
-        order["capture"] = dict(global_ranks=list(range(0, world, gpus)), skip_steps=1, steps=2)
+        order["capture"] = dict(global_ranks=list(range(0, world, width)), skip_steps=1, steps=2)
     return task, plan, order, group
 
 
@@ -156,6 +173,7 @@ def test_execution_options_and_immutable_workload():
     assert spec["expected"]["mock_data"] is False
     assert spec["expected"]["add_bias_linear"] is False
     assert spec["control"]["entrypoint"] == "/opt/FlagScale/flagscale/train/megatron/train_text.py"
+    assert spec["control"]["entry_sha256"] == group["inventory"]["entry"]
     plan["layout"]["mbs"] = 1
     with pytest.raises(ValueError, match="plan changed"):
         training.command(task, plan, order, group["inventory"], RUN)
@@ -163,6 +181,38 @@ def test_execution_options_and_immutable_workload():
     plan["config"]["train"]["model"]["seed"] = 1
     with pytest.raises(ValueError, match="plan changed"):
         training.command(task, plan, order, group["inventory"], RUN)
+
+
+def test_deployment_has_only_bundled_observers_and_frozen_inputs():
+    task, _, _, _ = build()
+    bundle = training.deployment(task)
+    root = task["framework"]["root"]
+    assert bundle["pythonpath"] == f"{root}:{root}/flagscale/train:{root}/flagscale/train/megatron"
+    assert bundle["log_marker"] == "elapsed time per iteration"
+    adapters = Path(training.__file__).parent
+    packaged = {
+        "training_entry.py": "megatron_observe.py",
+        "device_observe.py": "cuda_observe.py",
+        "observe.py": "observe.py",
+    }
+    assert set(bundle["files"]) == set(packaged)
+    for target, source in packaged.items():
+        assert (
+            sha256(bundle["files"][target].encode()).digest()
+            == sha256((adapters / source).read_bytes()).digest()
+        )
+    assert training.input_probe(task) == (adapters / "megatron_inputs.py").read_text()
+    assert training.input_fields(task) == dict(
+        inputs=INPUTS,
+        manifest=task["data"]["manifest"],
+        model=task["model"],
+        framework_root=root,
+        entrypoint=training.entrypoint(task),
+        min_sources=2,
+    )
+    task["execution"]["container"] = "other"
+    task["hardware"]["model"] = "NVIDIA synthetic"
+    assert training.deployment(task) == bundle
 
 
 def test_recovering_in_new_interpreter_rebuilds_identical_launch_spec():
@@ -189,13 +239,14 @@ print(m['digest'](spec))
 @pytest.mark.parametrize(
     ("section", "key", "value"),
     [
-        ("cluster", "framework_root", "relative"),
-        ("cluster", "framework_root", "/root/../old"),
-        ("cluster", "framework_root", "/opt/flag:/old"),
-        ("cluster", "entry_module", "flagscale.train.megatron.training"),
-        ("cluster", "entry_module", "flagscale.train.megatron.train_text.py"),
-        ("cluster", "entry_module", "flagscale.train.megatron.train_text;id"),
-        ("cluster", "entry_module", "external.train"),
+        ("framework", "type", "arbitrary.module"),
+        ("framework", "root", "relative"),
+        ("framework", "root", "/root/../old"),
+        ("framework", "root", "/opt/flag:/old"),
+        ("framework", "entry_module", "flagscale.train.megatron.training"),
+        ("framework", "entry_module", "flagscale.train.megatron.train_text.py"),
+        ("framework", "entry_module", "flagscale.train.megatron.train_text;id"),
+        ("framework", "entry_module", "external.train"),
         ("model", "num_layers", True),
         ("model", "num_layers", "--load"),
         ("model", "add_bias_linear", 1),
@@ -225,7 +276,7 @@ def test_reject_untrusted_workload_at_launch(section, key, value):
 def test_fixed_entry_cannot_be_patched():
     task, plan, order, group = build()
     task["search"] = dict(
-        patches=dict(test=dict(module=task["cluster"]["entry_module"], patched_sha256="bad"))
+        patches=dict(test=dict(module=task["framework"]["entry_module"], patched_sha256="bad"))
     )
     plan = layouts.make_plan(task, plan["layout"], dict(plan["edits"], patch="test"))
     with pytest.raises(ValueError, match="fixed training entry"):
@@ -268,8 +319,19 @@ def sample(index):
     return dict(sample_id=f"sample-{index}", mask_id=f"mask-{index}", tokens=32768 - index % 5)
 
 
-def transcript(kind="screen_reference", *, world=32, gpus=8, dense=False):
-    task, plan, order, group = build(kind, world=world, gpus=gpus, dense=dense)
+def transcript(kind="screen_reference", *, world=32, width=8, dense=False, patch=False):
+    task, plan, order, group = build(kind, world=world, width=width, dense=dense)
+    if patch:
+        task["search"] = dict(
+            patches=dict(
+                variant=dict(
+                    module="flagscale.train.megatron.layer",
+                    original_sha256=sha256(b"old").hexdigest(),
+                    patched_sha256=sha256(b"new").hexdigest(),
+                )
+            )
+        )
+        plan = layouts.make_plan(task, plan["layout"], dict(plan["edits"], patch="variant"))
     spec = training.command(task, plan, order, group["inventory"], RUN)
     steps = 100 if kind == "reference" else 3
     records = []
@@ -289,10 +351,10 @@ def transcript(kind="screen_reference", *, world=32, gpus=8, dense=False):
             rank=rank,
             world=world,
             dp_rank=dp,
-            host=group["nodes"][rank // gpus],
-            device=rank % gpus,
+            host=group["nodes"][rank // width],
+            device=rank % width,
             uuid=group["devices"][rank],
-            source={training.entrypoint(task): "entry-fingerprint"},
+            source={training.entrypoint(task): group["inventory"]["entry"]},
             tokenizer={"implementation": "HFTokenizerFS", "vocab_size": 248320, "eod": 248044},
             tokenizer_id="tokenizer-id",
             initial=f"initial-{rank}",
@@ -304,9 +366,11 @@ def transcript(kind="screen_reference", *, world=32, gpus=8, dense=False):
             profiler=capture,
             peak_gib=40 + rank / 10,
             reserved_gib=50 + rank / 10,
-            capacity_gib=79.6,
+            capacity_gib=140.6,
             elapsed_ms=order["measurement"]["timed_updates"] * 1000 + rank,
         )
+        if patch:
+            record["loaded_sha256"] = spec["control"]["patch"]["patched_sha256"]
         if capture:
             record["profile"] = dict(
                 rank=rank,
@@ -322,9 +386,9 @@ def transcript(kind="screen_reference", *, world=32, gpus=8, dense=False):
             node=i,
             code=0,
             lines=[],
-            records=records[gpus * i : gpus * (i + 1)][::-1],
+            records=records[width * i : width * (i + 1)][::-1],
         )
-        for i in range(world // gpus)
+        for i in range(world // width)
     ]
     results[-1]["lines"] = [
         f"[worker] iteration {i:6} /  {steps} | consumed samples: {256 * i} | "
@@ -354,15 +418,18 @@ def test_full_window_receipt_from_four_nodes():
     assert row["loss"] == 11 and row["tflops_per_gpu"] == 112.7
     measured = verify.validate_run(task, plan, order, receipt)
     assert measured["mean_ms"] == pytest.approx(30031 / 30)
+    assert measured["mfu_pct"] == pytest.approx(
+        112.7 / task["hardware"]["bf16_peak_tflops_per_device"] * 100
+    )
     tokens = sum(32768 - i % 5 for i in range(70 * 256, 100 * 256))
     assert measured["tokens_s"] == pytest.approx(tokens * 1000 / 30031)
 
 
 def test_dense_single_source_two_nodes_two_devices_each():
-    args = transcript(world=4, gpus=2, dense=True)
+    args = transcript(world=4, width=2, dense=True)
     task, plan, order, group, spec, results = args
     assert spec["control"]["entrypoint"] == "/srv/flag/flagscale/train/megatron/train_dense.py"
-    assert spec["control"]["entry_module"] == task["cluster"]["entry_module"]
+    assert spec["control"]["entry_module"] == task["framework"]["entry_module"]
     assert spec["expected"]["data_path"] == ["1", INPUTS + "/single/data"]
     assert spec["expected"]["add_bias_linear"] is True
     assert "--ffn-hidden-size" in spec["args"]
@@ -378,7 +445,7 @@ def test_dense_single_source_two_nodes_two_devices_each():
     assert receipt["updates"][0]["sample_id"] == digest(
         [sample(i)["sample_id"] for i in range(256)]
     )
-    task["cluster"]["gpus_per_node"] = 3
+    task["cluster"]["devices_per_node"] = 3
     with pytest.raises(ValueError, match="topology"):
         training.normalize(*args)
 
@@ -396,6 +463,45 @@ def test_profile_has_no_timing_result_and_needs_each_requested_rank():
     results[-1]["records"][-1].pop("profile")
     with pytest.raises(ValueError):
         verify.validate_run(task, plan, order, training.normalize(*args), ref)
+
+
+def test_profile_from_a_different_rank_is_not_accepted():
+    args = transcript("profile")
+    results = args[-1]
+    first, second = (node["records"][-1] for node in results[:2])
+    first["profile"], second["profile"] = second["profile"], first["profile"]
+    with pytest.raises(ValueError, match="misattributed"):
+        training.normalize(*args)
+
+
+def test_entry_sha_is_pinned_at_launch_and_collection():
+    args = transcript()
+    task, plan, order, group, spec, _ = args
+    spec["control"]["entry_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="launch entry mismatch"):
+        training.normalize(*args)
+    group["inventory"].pop("entry")
+    with pytest.raises(ValueError, match="SHA-256"):
+        training.command(task, plan, order, group["inventory"], RUN)
+
+
+def test_every_rank_must_apply_exact_frozen_patch():
+    args = transcript(patch=True)
+    assert training.normalize(*args)["edits"]["patch"] == "variant"
+    args[-1][-1]["records"][0]["loaded_sha256"] = sha256(b"old").hexdigest()
+    with pytest.raises(ValueError, match="patch not applied"):
+        training.normalize(*args)
+
+
+def test_environment_identity_ignores_reproduction_session_but_pins_image():
+    args = transcript()
+    task, _, _, group, _, _ = args
+    expected = training.normalize(*args)["environment"]
+    task["cluster"]["reproduce_nodes"] = group["nodes"]
+    task["execution"]["origin_id"] = "independent"
+    assert training.normalize(*args)["environment"] == expected
+    task["execution"]["image_id"] = "sha256:" + "b" * 64
+    assert training.normalize(*args)["environment"] != expected
 
 
 @pytest.mark.parametrize(

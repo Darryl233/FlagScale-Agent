@@ -1,17 +1,25 @@
 # TrainingRSI 任务 · Qwen3.6-35B-A3B 长序列训练
 
-在 8 台候选机中动态选择 4 台可用整机，用 32 张 H100 优化纯文本训练，目标是缩短完成一次全局参数更新的稳态用时。用 [TrainingRSI](../../../flagscale_agent/skills/training-rsi/SKILL.md) 执行[机器可读任务书](task.yaml)。独立冷启动，不读取既往会话、实验日志、配置、脚本或报告。
+从授权节点中动态选择所需的空闲整机，优化纯文本训练，目标是缩短完成一次全局参数更新的稳态用时。用 [TrainingRSI](../../../flagscale_agent/skills/training-rsi/SKILL.md) 执行[机器可读任务书](task.yaml)。独立冷启动，不读取既往会话、实验日志、配置、脚本或报告。
 
 ## 初始环境和资源
 
+下表记录当前四机任务的部署信息。执行时以本次 `task.yaml` 中的 `hardware`、`cluster`、`execution` 和 `framework` 为准。型号、节点、容器和路径都不能从目录名或示例推断。
+
 | 项目 | 条件 |
 |---|---|
-| 调度端 | 用户的 Mac，已配置 FlagScale-Agent 模型服务、宿主机 SSH 及主机身份校验。仅由 Skill 内的 H100 执行程序通过 SSH 和 Docker 提交与查询。 |
+| 调度端 | 用户的 Mac，已配置 FlagScale-Agent 模型服务、宿主机 SSH 及主机身份校验。通过 `execution.type: ssh_docker` 向已部署的容器提交和查询作业。 |
 | 候选机器 | `10.8.1.105`、`10.8.1.106`、`10.8.1.155`、`10.8.2.151`、`10.8.1.137`、`10.8.1.23`、`10.8.1.40`、`10.8.1.170` |
 | 设备 | 每台 8 张 NVIDIA H100 80GB。运行前重新探测，按四机整组分配，同组完成基线、候选和配对验证。不足四台暂停，不抢占设备。 |
-| 基础镜像 | `flagscale/qwen-122b:20261202-h100-ssh`，镜像 ID 以 YAML 为准。使用镜像内的 `flagscale-train` 环境和 FlagScale 的 Megatron 训练入口。 |
+| 基础镜像 | `flagscale/qwen-122b:20261202-h100-ssh`，镜像 ID 以 YAML 为准。`execution.python` 指定解释器。`framework.type: megatron` 使用 `framework.root` 下的 `framework.entry_module`。 |
 | 隔离容器 | 预期名称 `liyuzhuo-trainingrsi-clean`，以预检结果为准。需要独立部署，禁止复用挂载完整历史目录的容器。 |
 | 共享存储 | 只读输入 `/public-nvme/flagscale/liyuzhuo/training-rsi-inputs`，本轮专用读写目录 `/public-nvme/flagscale/liyuzhuo/training-rsi-clean`。不得访问其他用户目录或干预已有作业。 |
+
+### 沿用本任务切换 CUDA 设备
+
+1. 复制任务书到新目录，保留同目录的说明文件，给新实验指定独立 `task_id`。例如换用 H200 时，保持 `hardware.type: cuda`，把 `hardware.model` 改为 `NVIDIA H200`。型号需与设备报告的完整名称或型号前缀匹配。按实际规格核对 `hardware.bf16_peak_tflops_per_device`、`cluster.capacity_gib` 以及 `require_nvlink` 和 `require_rdma`。峰值由任务书提供，工具不会按型号查表。
+2. 用有权使用的候选节点更新 `cluster.hosts`。所需整机数等于 `cluster.world_size` 除以 `cluster.devices_per_node`。若容器、挂载、解释器和训练入口不变，保留 `execution` 与 `framework`。换镜像时核实镜像 ID 和入口。这里没有指定或验证可用的 H200 节点。
+3. 将下方启动命令中的 `task` 指向新 YAML，另建实验目录并重新预检。只有实际型号、容量、互联和环境满足要求且组内型号一致的整机才可入选。重新建立参考与基线，不沿用其他设备的运行单。
 
 ## 训练任务
 
@@ -34,7 +42,7 @@
 
 1. 核实八台候选机中允许使用的机器和外部预留。`cluster.hosts` 只列有使用权的节点，本次从表中的八台机器选择四台。当前适配器没有接入集群调度器，空闲检测和同一 Mac 用户的互斥锁无法代表外部授权。
 2. 各候选机需要预先部署同名非特权容器，镜像摘要见任务书。容器内应能绑定本机 IP，使用 GPU、NVLink 和 RDMA，并能在选定的四机间建立训练连接。期望镜像内有 `/root/miniconda3/envs/flagscale-train/bin/python` 与 `/workspace/qwen3.5-122b-a10b/FlagScale/flagscale/train/megatron/train_qwen35.py`，支持任务所需的 HFTokenizerFS 和纯文本训练。启动程序不会创建、重启或清理容器。
-3. 仅绑定 `/public-nvme/flagscale/liyuzhuo` 下授权的两个共享子目录，宿主机和容器内使用相同绝对路径。`cluster.inputs_dir` 只读，`cluster.work_dir` 可写。每次独立实验使用新建的空工作目录和专属容器，跨机器看到同一份文件。禁止挂载父目录、历史输出、SSH 凭据或 Docker 套接字。每次运行有独立的 `<experiment_id>/<run_id>/` 目录。同一实验恢复时保留这些目录。
+3. 仅绑定 `/public-nvme/flagscale/liyuzhuo` 下授权的两个共享子目录，宿主机和容器内使用相同绝对路径。`execution.inputs_dir` 只读，`execution.work_dir` 可写。每次独立实验使用新建的空工作目录和专属容器，跨机器看到同一份文件。禁止挂载父目录、历史输出、SSH 凭据或 Docker 套接字。每次运行有独立的 `<experiment_id>/<run_id>/` 目录。同一实验恢复时保留这些目录。
 4. 输入根目录包含 `blend.json`、模型与分词器目录、已授权的完整语料。清单由数据提供者确认，程序核对声明和可读性，不能从文件名推断语料是否完整。下例只说明字段，路径和权重必须替换为真实清单的全部条目。
 
 ```json
@@ -52,7 +60,7 @@
 
 ## 初筛和执行参数
 
-初筛至少尝试两种不同工作划分。任务没有给定初始布局或性能结果。按实际预算设置 `budget.max_runs`、`budget.device_hours`、`budget.wall_minutes` 和单次耗时估计 `search.estimate_s`。`search.timeout_s` 的默认值为 21,600 秒，达到查询上限不会终止远端训练。
+初筛至少尝试两种不同工作划分。任务没有给定初始布局或性能结果。按实际预算设置 `budget.max_runs`、`budget.device_hours`、`budget.wall_minutes` 和单次耗时估计 `search.estimate_s`。本任务的 `search.timeout_s` 为 21,600 秒，达到查询上限不会终止远端训练。
 
 `edits` 为对象。执行选项的键以 `execution_options` 为准，枚举和环境变量均为字符串，开关用布尔值 `true` 或 `false`。可选的 `patch` 为已授权的补丁名称，初筛不支持补丁。
 
@@ -102,21 +110,21 @@ python "$skill/scripts/run.py" preflight "$task" --root "$root/probe" &&
   run_training_rsi_agent
 ```
 
-预检只读远端并在 Mac 保存探测结果，不会启动训练。正式运行由原生 FlagScale-Agent 主会话接管，`init` 会重新探测和绑定设备。主会话与子任务从同一 `FLAGSCALE_AGENT_CONFIG` 加载模型服务，先核对其中的 provider、model、base_url 和凭据来源。保存 `root` 输出的绝对路径。
+预检只读远端并在 Mac 保存探测结果，不会启动训练。输出的 `platform` 为任务指定的型号，`observed_model` 为入选组实测的完整型号，`nodes` 为本次可用节点。正式运行由原生 FlagScale-Agent 主会话接管，`init` 会重新探测和绑定设备。主会话与子任务从同一 `FLAGSCALE_AGENT_CONFIG` 加载模型服务，先核对其中的 provider、model、base_url 和凭据来源。保存 `root` 输出的绝对路径。
 
 每次实验有独立的 `FLAGSCALE_HOME`、任务账本、会话目录和临时目录，模型服务配置沿用本机设置。模型服务会收到任务快照和所选证据。远程训练仅接收任务参数和运行代码。原生会话具备通用文件和 shell 工具，独立目录只隔离默认记忆和任务记录。务必限制到本次授权环境。
 
 ## 设备绑定和恢复
 
-两次采样核对空闲、宿主机与容器设备 UUID、镜像和挂载，按 NVLink、RDMA 端口、路由与共享目录选择整组。预检无法证明端到端带宽。记录见 `facts/h100-probes/` 和 `facts/cluster.json`。每次下单前重查原组并取得全部 GPU 锁，生成 hostfile。Mac 分别向四台容器发起同一作业的四个 torchrun 节点，使用统一的 rendezvous 地址和运行凭据，无需容器之间再做 SSH。训练只在远端执行。
+两次采样核对空闲、宿主机与容器设备 UUID、镜像和挂载，按 NVLink、RDMA 端口、路由与共享目录选择整组。预检无法证明端到端带宽。记录见 `facts/device-probes/`、`device-group.json` 和初始化后的 `facts/cluster.json`。每次下单前重查原组并取得全部 GPU 锁，生成 hostfile。Mac 分别向四台容器发起同一作业的四个 torchrun 节点，使用统一的 rendezvous 地址和运行凭据，无需容器之间再做 SSH。训练只在远端执行。
 
 ```bash
 python "$skill/scripts/run.py" status "$root/search"
 ```
 
-确认旧主会话已退出后，用原来的 `root`、`task` 和 `skill` 再调用 `run_training_rsi_agent`，不要再次执行创建临时目录的命令。只需续办中断请求时，可单独执行 `python "$skill/scripts/run.py" resume "$root/search"`。它只完成已有请求，后续决策由原生主会话继续。旧版自动搜索创建的账本仍由对应旧版恢复。
+确认旧主会话已退出后，用原来的 `root`、`task` 和 `skill` 再调用 `run_training_rsi_agent`，不要再次执行创建临时目录的命令。只需续办中断请求时，可单独执行 `python "$skill/scripts/run.py" resume "$root/search"`。它只完成已有请求，后续决策由原生主会话继续。版本 1 的账本与复跑包须由原版本恢复。切换版本前先确认旧任务已结束且锁已释放。版本 2 按设备 UUID 共用 `devices.sqlite`，只读检查原有锁库。不要用两版同时申请资源。
 
-预检只探测一次。正式运行首次选机不足四台时会退避重查，默认最多等待 60 秒，可设置 `search.allocation_wait_s`。若仍不足，查看探测记录，资源恢复后用同一目录继续。已选组不可静默换机。必须换机时，在确认旧单已终止后启动新实验，重建数值参考和性能基线。对照时不跨组计算收益。
+预检只探测一次。正式运行首次选机不足四台时会退避重查，本任务的 `search.allocation_wait_s` 设为 60 秒。若仍不足，查看探测记录，资源恢复后用同一目录继续。已选组不可静默换机。必须换机时，在确认旧单已终止后启动新实验，重建数值参考和性能基线。对照时不跨组计算收益。
 
 提交前写入 `orders/`、`runs/<run_id>/submitted.json`。断线或进程消失时先查看 `last-status.json`，沿用本轮 `resume`。对已提交的单次训练只查询原单，核对容器、节点、启动标识与退出回执。四台均能确认终态后才释放锁。已提交但缺少退出回执、节点未接单或容器已丢失时，需由维护者核实原单状态。不要删除锁、清理进程或换编号重提。预检或提交异常返回码为 2，验收阻塞为 1。
 
@@ -133,7 +141,7 @@ python "$skill/scripts/run.py" status "$root/search"
 
 `updates` 逐步核对 `sample_id`、`mask_id` 和有效 `tokens`。每步 `samples` 为 256，`skipped` 为 `false`。示例的损失容差为 `|loss - ref| ≤ 0.001 + 0.001 × |ref|`，预热步也参与核验。
 
-平均步时为 `window.elapsed_ms / window.count`。MFU 百分比为同一窗口的 `tflops_per_gpu` 均值除以 989.4 再乘 100。仅同组、同入口、等工作量、相同窗口且未采样的结果可比较。正式收益至少需要两对交替复测，最小配对节省时间须超过两组各自的极差和 `measurement.min_delta_ms`。交付版本还需在独立运行目录通过复跑。
+平均步时为 `window.elapsed_ms / window.count`。MFU 百分比为同一窗口的 `tflops_per_gpu` 均值除以 `hardware.bf16_peak_tflops_per_device` 再乘 100（当前为 989.4）。仅同组、同入口、等工作量、相同窗口且未采样的结果可比较。正式收益至少需要两对交替复测，最小配对节省时间须超过两组各自的极差和 `measurement.min_delta_ms`。交付版本还需在独立运行目录通过复跑。
 
 主 Agent 已导出时直接查看结果。手工导出需要新目录。
 

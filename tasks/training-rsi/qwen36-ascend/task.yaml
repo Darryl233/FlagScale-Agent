@@ -1,6 +1,6 @@
 # Live example for the paired 2 x 16 910C training image.
 # Set actual capacity, tolerances, and activation bounds before using it.
-schema_version: 1
+schema_version: 2
 task_id: qwen36-pilot
 guide: README.md
 model: {seq_length: 16384, precision: bf16, num_layers: 40, num_experts: 256}
@@ -11,11 +11,18 @@ numerics:
   reference: trusted_entry
   checks:
     - {metric: loss, atol: 0.001, rtol: 0.001}
-cluster:
-  backend: ascend_pair
-  platform: Ascend 910C
+hardware:
+  type: ascend
+  model: Ascend 910C
+execution:
+  type: paired_launcher
   launcher: /root/flagscale-experiment/run_from_master.py
+framework:
+  type: flagscale
+  template: /root/flagscale-experiment/baseline/train.yaml
+cluster:
   world_size: 32
+  devices_per_node: 16
   capacity_gib: 64
 measurement: {warmup_updates: 10, timed_updates: 10, pairs: 3, min_delta_ms: 1}
 budget: {max_runs: 36}

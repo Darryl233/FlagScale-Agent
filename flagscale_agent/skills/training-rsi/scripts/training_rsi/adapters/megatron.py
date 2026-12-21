@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from .. import layouts
+from ..environment import hardware_adapter
 from ..state import digest
 from ..task import number, require
+
+HERE = Path(__file__).resolve().parent
+FORMATS = {"torchrun"}
+LAYOUT_EDITS = True
+IDENTITY_FIELDS = ("entry_id", "tokenizer_id")
+PROFILE_UPDATES = True
+MASK_ID = True
+THROUGHPUT = "tflops_per_gpu"
 
 # Only trusted task fields can contribute to the launch. Keep workload controls
 # disjoint from launcher, checkpoint, observation and Agent-selected layout flags.
@@ -59,10 +68,81 @@ NEGATIVE_FLAGS = {
 }
 
 
+# Supported execution choices, never suggested initial values. Input identity,
+# training semantics, profiler controls and launcher arguments are not editable.
+SWITCHES = {
+    "sequence_parallel",
+    "use_distributed_optimizer",
+    "optimizer_cpu_offload",
+    "use_precision_aware_optimizer",
+    "moe_grouped_gemm",
+    "moe_permute_fusion",
+    "moe_shared_expert_overlap",
+    "cross_entropy_loss_fusion",
+    "overlap_grad_reduce",
+    "overlap_param_gather",
+    "tp_comm_overlap",
+}
+
+
+def execution_options(task):
+    return (
+        SWITCHES
+        | hardware_adapter(task).ENV.keys()
+        | {"recompute", "moe_token_dispatcher_type", "attention_backend"}
+    )
+
+
+def check_execution(task, layout, edits):
+    env = hardware_adapter(task).ENV
+    for k, v in edits.items():
+        if k in SWITCHES:
+            require(type(v) is bool, f"invalid boolean {k}")
+        elif k in env:
+            require(isinstance(v, str) and re.fullmatch(env[k], v), f"invalid environment {k}")
+        elif k == "recompute":
+            require(v in ("full", "selective", "none"), "invalid recompute mode")
+        elif k == "moe_token_dispatcher_type":
+            require(v in ("alltoall", "allgather"), "unsupported dispatcher")
+        elif k == "attention_backend":
+            require(v in ("auto", "fused", "flash", "unfused"), "invalid attention backend")
+        else:
+            require(k == "patch", f"unknown execution option {k}")
+    if edits.get("overlap_param_gather"):
+        require(
+            edits.get("use_distributed_optimizer") and edits.get("overlap_grad_reduce"),
+            "parameter gather requires distributed optimizer and gradient overlap",
+        )
+    if edits.get("optimizer_cpu_offload"):
+        require(
+            edits.get("use_precision_aware_optimizer"), "offload needs precision aware optimizer"
+        )
+    if edits.get("sequence_parallel"):
+        require(layout["tp"] > 1, "sequence parallel needs TP > 1")
+    if layout["ep"] > 1 and layout["tp"] > 1:
+        require(edits.get("sequence_parallel"), "combined TP and EP require sequence parallel")
+    if edits.get("tp_comm_overlap"):
+        require(edits.get("sequence_parallel"), "TP overlap needs sequence parallel")
+    if edits.get("moe_shared_expert_overlap"):
+        require(
+            edits.get("moe_token_dispatcher_type") == "alltoall",
+            "shared expert overlap requires alltoall",
+        )
+
+
+def render_edits(task, cfg, layout, edits):
+    check_execution(task, layout, edits)
+    if "patch" in edits:
+        cfg["patch_id"] = task["search"]["patches"][edits["patch"]]["patched_sha256"]
+    cfg["execution"] = edits
+    return cfg
+
+
 def entrypoint(task):
     """Construct a container path without accepting an arbitrary script or import."""
-    cluster = task["cluster"]
-    root, module = cluster.get("framework_root"), cluster.get("entry_module")
+    framework = task["framework"]
+    require(framework.get("type") == "megatron", "expected Megatron framework")
+    root, module = framework.get("root"), framework.get("entry_module")
     require(
         isinstance(root, str)
         and re.fullmatch(r"(?:/[a-zA-Z0-9_.-]+)+", root)
@@ -76,6 +156,43 @@ def entrypoint(task):
         "invalid FlagScale Megatron entry_module",
     )
     return str(PurePosixPath(root, *module.split(".")).with_suffix(".py"))
+
+
+def input_fields(task):
+    return dict(
+        inputs=task["execution"]["inputs_dir"],
+        manifest=task["data"]["manifest"],
+        model=task["model"],
+        framework_root=task["framework"]["root"],
+        entrypoint=entrypoint(task),
+        min_sources=task["data"].get("min_sources", 1),
+    )
+
+
+def input_probe(task):
+    """The probe is bundled with the adapter, never supplied as task text."""
+    return (HERE / "megatron_inputs.py").read_text(encoding="utf-8")
+
+
+def deployment(task):
+    """Bundle the selected device observer under a stable import name."""
+    directory = PurePosixPath(entrypoint(task)).parent
+    root = task["framework"]["root"]
+    observer_file = getattr(hardware_adapter(task), "OBSERVER_FILE", None)
+    require(
+        isinstance(observer_file, str) and re.fullmatch(r"[a-z0-9_]+_observe[.]py", observer_file),
+        "missing hardware observer for Megatron",
+    )
+    files = {
+        "training_entry.py": (HERE / "megatron_observe.py").read_text(encoding="utf-8"),
+        "observe.py": (HERE / "observe.py").read_text(encoding="utf-8"),
+        "device_observe.py": (HERE / observer_file).read_text(encoding="utf-8"),
+    }
+    return dict(
+        pythonpath=f"{root}:{directory.parent}:{directory}",
+        log_marker="elapsed time per iteration",
+        files=files,
+    )
 
 
 def validate_options(options, required, flags, ints, reals, enums):
@@ -95,6 +212,16 @@ def validate_options(options, required, flags, ints, reals, enums):
             )
         else:
             raise ValueError(f"unexpected workload option {key}")
+
+
+def prepare_task(task, base):
+    require(
+        set(task["framework"]) == {"type", "root", "entry_module"},
+        "unexpected or missing Megatron framework fields",
+    )
+    validate_workload(task)
+    checks = task["numerics"]["checks"]
+    require(len(checks) == 1 and checks[0]["metric"] == "loss", "invalid loss check")
 
 
 def validate_workload(task):
@@ -175,18 +302,21 @@ def command(task, plan, order, info, base):
     """Execution options are separate from the immutable model and update rules."""
     validate_workload(task)
     valid_inventory(info, task["data"].get("min_sources", 1))
+    require(
+        isinstance(info.get("entry"), str) and re.fullmatch(r"[0-9a-f]{64}", info["entry"]),
+        "missing training entry SHA-256",
+    )
     cfg = plan["config"]
     layout = plan["layout"]
     edits = plan["edits"]
     axes = {k: layout[k] for k in (*layouts.FIELDS, "mbs")}
     require(layouts.check_layout(task, axes) == layout, "plan changed")
-    layouts.check_execution(layout, edits)
     require(
         cfg == layouts.render(task, layout, edits) and digest(cfg) == plan["config_id"],
         "plan changed",
     )
-    cluster = task["cluster"]
-    root = PurePosixPath(cluster["inputs_dir"])
+    framework = task["framework"]
+    root = PurePosixPath(task["execution"]["inputs_dir"])
     m = order["measurement"]
     count = number(m["warmup_updates"], "warmup", integer=True) + number(
         m["timed_updates"], "timed updates", integer=True, minimum=1
@@ -218,8 +348,8 @@ def command(task, plan, order, info, base):
         "--data-cache-path",
         str(base / "data-cache"),
     ]
-    env = {k: v for k, v in edits.items() if k in layouts.ENV}
-    for key in layouts.SWITCHES | {"attention_backend", "moe_token_dispatcher_type"}:
+    env = {k: v for k, v in edits.items() if k in hardware_adapter(task).ENV}
+    for key in SWITCHES | {"attention_backend", "moe_token_dispatcher_type"}:
         if key in edits:
             fixed[key] = edits[key]
             expected[key] = edits[key]
@@ -253,8 +383,9 @@ def command(task, plan, order, info, base):
         warmup=m["warmup_updates"],
         count=count,
         entrypoint=entrypoint(task),
-        framework_root=cluster["framework_root"],
-        entry_module=cluster["entry_module"],
+        entry_sha256=info["entry"],
+        framework_root=framework["root"],
+        entry_module=framework["entry_module"],
         fields=sorted(expected),
         env=env,
     )
@@ -263,8 +394,8 @@ def command(task, plan, order, info, base):
     if "patch" in edits:
         patch = task["search"]["patches"][edits["patch"]]
         require(
-            patch["module"] != cluster["entry_module"]
-            and not cluster["entry_module"].startswith(patch["module"] + "."),
+            patch["module"] != framework["entry_module"]
+            and not framework["entry_module"].startswith(patch["module"] + "."),
             "fixed training entry",
         )
         control["patch"] = {k: patch[k] for k in ("original_sha256", "patched_sha256", "module")}
@@ -278,7 +409,7 @@ def measurements(lines):
         "consumed": r"consumed samples:\s*(\d+)",
         "samples": r"global batch size:\s*(\d+)",
         "step_ms": r"elapsed time per iteration \(ms\):\s*([0-9.eE+-]+)",
-        "tflops_per_gpu": r"throughput per GPU \(TFLOP/s/GPU\):\s*([0-9.eE+-]+)",
+        THROUGHPUT: r"throughput per GPU \(TFLOP/s/GPU\):\s*([0-9.eE+-]+)",
         "loss": r"\blm loss:\s*([0-9.eE+-]+)",
         "skips": r"number of skipped iterations:\s*(\d+)",
         "nan": r"number of nan iterations:\s*(\d+)",
@@ -289,7 +420,7 @@ def measurements(lines):
         for key, pattern in fields.items():
             match = re.search(pattern, line)
             require(match, f"missing log field {key}")
-            row[key] = (float if key in ("loss", "tflops_per_gpu", "step_ms") else int)(match[1])
+            row[key] = (float if key in ("loss", THROUGHPUT, "step_ms") else int)(match[1])
         row["skipped"] = bool(row.pop("skips") or row.get("nan"))
         rows.append(row)
     return rows
@@ -322,8 +453,8 @@ def sample_order(records, layout, index):
 def normalize(task, plan, order, group, spec, results):
     cluster = task["cluster"]
     world = number(cluster["world_size"], "world_size", integer=True, minimum=1)
-    gpus = number(cluster["gpus_per_node"], "gpus_per_node", integer=True, minimum=1)
-    nodes, remainder = divmod(world, gpus)
+    width = number(cluster["devices_per_node"], "devices_per_node", integer=True, minimum=1)
+    nodes, remainder = divmod(world, width)
     target = entrypoint(task)
     require(
         not remainder
@@ -341,8 +472,8 @@ def normalize(task, plan, order, group, spec, results):
         all(
             n["node"] == i
             and n["host"] == group["nodes"][i]
-            and len(n["records"]) == gpus
-            and all(r["rank"] // gpus == i for r in n["records"])
+            and len(n["records"]) == width
+            and all(r["rank"] // width == i for r in n["records"])
             for i, n in enumerate(results)
         ),
         "rank on wrong host",
@@ -351,10 +482,15 @@ def normalize(task, plan, order, group, spec, results):
     gbs = task["update"]["global_batch_size"]
     profile = order["kind"] == "profile"
     inventory = group["inventory"]
+    require(
+        spec["control"]["entrypoint"] == target
+        and spec["control"]["entry_sha256"] == inventory["entry"],
+        "launch entry mismatch",
+    )
     for r in records:
         rank = r["rank"]
-        require(r["world"] == world and r["device"] == rank % gpus, "unexpected device placement")
-        require(r["uuid"].lower() == group["devices"][rank].lower(), "GPU identity mismatch")
+        require(r["world"] == world and r["device"] == rank % width, "unexpected device placement")
+        require(r["uuid"].lower() == group["devices"][rank].lower(), "device identity mismatch")
         require(r["source"].get(target) == inventory["entry"], "wrong training entry")
         require(
             r["tokenizer_id"] and r["tokenizer_id"] == records[0]["tokenizer_id"],
@@ -376,6 +512,13 @@ def normalize(task, plan, order, group, spec, results):
             r["profiler"] is (rank in order.get("capture", {}).get("global_ranks", [])),
             "unexpected profiling",
         )
+        if r["profiler"]:
+            require(
+                isinstance(r.get("profile"), dict) and r["profile"].get("rank") == rank,
+                "missing or misattributed rank profile",
+            )
+        else:
+            require("profile" not in r, "unexpected rank profile")
     lines = [line for node in results for line in node["lines"]]
     rows = measurements(lines)
     require(len(rows) == count, "incomplete or duplicate step logs")
@@ -399,7 +542,9 @@ def normalize(task, plan, order, group, spec, results):
         devices=group["devices"],
         environment=digest(
             [
-                task["cluster"]["image_id"],
+                task["execution"]["image_id"],
+                task["hardware"],
+                task["framework"],
                 inventory,
                 [r["framework"] for r in records],
                 [r["source"] for r in records],

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from training_rsi.adapters import ascend_pair
+from training_rsi.adapters import flagscale, paired_launcher
 from training_rsi.layouts import check_layout, make_plan
 from training_rsi.patches import freeze
 from training_rsi.runner import ExperimentWorker
@@ -78,9 +78,10 @@ def paired(tmp_path, world=32):
     task.pop("replay")
     task.pop("template")
     task["search"].pop("layouts")
-    task["cluster"] = dict(
-        backend="ascend_pair", launcher=launcher.name, world_size=world, capacity_gib=32
-    )
+    task["cluster"] = dict(world_size=world, devices_per_node=world // 2, capacity_gib=32)
+    task["hardware"] = dict(type="ascend", model="Test NPU")
+    task["execution"] = dict(type="paired_launcher", launcher=launcher.name)
+    task["framework"] = dict(type="flagscale", template="baseline/train.yaml")
     task["update"]["global_batch_size"] = world
     publish(tmp_path / "spec.yaml", task)
     return load_task(tmp_path / "spec.yaml")
@@ -89,24 +90,24 @@ def paired(tmp_path, world=32):
 @pytest.mark.parametrize("world", [4, 32])
 def test_supervised_launcher(tmp_path, world):
     task = paired(tmp_path, world)
-    facts = ascend_pair.discover(task)
+    facts = paired_launcher.discover(task)
     assert facts["peer"] == "other" and facts["world_size"] == world
     state = State(tmp_path / "live", task)
     state.put("refs", "start", time.time())
     worker = ExperimentWorker(state)
     plan = make_plan(task, check_layout(task, {}))
-    ref = worker.execute(plan, "screen", "reference")
+    ref = worker.execute(plan, "screen_reference", "reference")
     assert ref["valid"], ref
     assert ref["mean_ms"] == 100
     assert ref["peak_gib"] == [20] * world
     assert ref["device_seconds"] > 0
     work = state.root / "runs" / ref["run_id"]
     assert read(work / "receipt.json")["updates"][0]["step_ms"] == 90
-    assert worker.execute(plan, "screen", "reference") == ref
+    assert worker.execute(plan, "screen_reference", "reference") == ref
     records = [read(work / f"rank_{i}.json") for i in range(world)]
     records[-1]["effective"]["global_batch_size"] = 1
     with pytest.raises(ValueError, match=f"rank {world - 1}"):
-        ascend_pair.normalize(
+        flagscale.normalize(
             task,
             plan,
             state.get("orders", ref["run_id"]),
@@ -122,7 +123,7 @@ def test_smoke_runs_requested_updates(tmp_path, count):
     task["measurement"]["smoke_updates"] = count
     plan = make_plan(task, check_layout(task, {}))
     order = dict(kind="smoke", run_id="smoke", timeout_s=10)
-    receipt = ascend_pair.run(task, plan, order, tmp_path / "work")
+    receipt = paired_launcher.run(task, plan, order, tmp_path / "work")
     assert len(receipt["updates"]) == count
 
 
@@ -138,14 +139,14 @@ def test_peer_rank_boundary_and_cost(tmp_path, monkeypatch):
         fetched.append(rank)
         return json.dumps({"rank": rank})
 
-    monkeypatch.setattr(ascend_pair, "invoke", peer_read)
-    assert ascend_pair.rank_records(task, tmp_path) == [{"rank": i} for i in range(4)]
+    monkeypatch.setattr(paired_launcher, "invoke", peer_read)
+    assert paired_launcher.rank_records(task, tmp_path) == [{"rank": i} for i in range(4)]
     assert fetched == [2, 3]
     source = tmp_path / "job/runs/01/input.yaml"
     publish(source, {})
     end = source.stat().st_mtime + 10
-    monkeypatch.setattr(ascend_pair.time, "time", lambda: end)
-    assert ascend_pair.device_seconds(tmp_path, 20, 4) == 40
+    monkeypatch.setattr(paired_launcher.time, "time", lambda: end)
+    assert paired_launcher.device_seconds(tmp_path, 20, 4) == 40
 
 
 def test_profile_indices(tmp_path):
@@ -166,7 +167,7 @@ def test_profile_indices(tmp_path):
             f"{rank},1,MatMul,5000,1000\n"
             f"{rank},2,MatMul,7000,2000\n",
         )
-    receipt = ascend_pair.collect_trace(task, plan, order, folder)
+    receipt = paired_launcher.collect_trace(task, plan, order, folder)
     assert "opportunities" not in receipt["trace"]
     profiles = receipt["trace"]["summary"]["profiles"]
     assert [p["rank"] for p in profiles] == [0, 16]
@@ -176,18 +177,18 @@ def test_profile_indices(tmp_path):
     assert step["hotspots"][0] == dict(name="MatMul", calls=2, sum_ms=4, first_line=2)
     events = [dict(id="operator", ms=1, after=[])]
     publish(folder / "evidence.json", dict(summary={}, events=events, opportunities=["suggestion"]))
-    supplemented = ascend_pair.collect_trace(task, plan, order, folder)
+    supplemented = paired_launcher.collect_trace(task, plan, order, folder)
     assert supplemented["trace"] == dict(summary=receipt["trace"]["summary"], events=events)
     publish(
         folder / "traces/rank-16/export/kernel_details.csv",
         "Rank ID,Step Id,Name,Start Time(us),Duration(us)\n0,1,MatMul,0,1000\n",
     )
     with pytest.raises(ValueError, match="rank mismatch"):
-        ascend_pair.collect_trace(task, plan, order, folder)
+        paired_launcher.collect_trace(task, plan, order, folder)
     assert receipt["profiler"] and receipt["captured_ranks"] == [0, 16]
     order["capture"]["steps"] = 3
     with pytest.raises(ValueError, match="incomplete"):
-        ascend_pair.collect_trace(task, plan, order, folder)
+        paired_launcher.collect_trace(task, plan, order, folder)
 
 
 @pytest.mark.parametrize("labels", [("1", "1"), ("1", "3"), ("", "")])
@@ -204,9 +205,9 @@ def test_profile_step_coverage(tmp_path, labels):
     )
     if labels[0]:
         with pytest.raises(ValueError, match="kernel steps"):
-            ascend_pair.collect_trace(task, plan, order, folder)
+            paired_launcher.collect_trace(task, plan, order, folder)
     else:
-        receipt = ascend_pair.collect_trace(task, plan, order, folder)
+        receipt = paired_launcher.collect_trace(task, plan, order, folder)
         profile = receipt["trace"]["summary"]["profiles"][0]
         assert not profile["step_ids_verified"] and profile["steps"][0]["step"] == "unassigned"
 
@@ -235,24 +236,24 @@ def test_profile_patch_checks_every_rank(tmp_path):
         capture={"global_ranks": [0], "steps": 1, "skip_steps": 1},
     )
     work = tmp_path / "job"
-    receipt = ascend_pair.run(task, plan, order, work)
+    receipt = paired_launcher.run(task, plan, order, work)
     assert receipt["trace"]["patch"]["loaded_sha256"] == [spec["patched_sha256"]] * 2
     peer = work / "rank_1.json"
     publish(peer, dict(read(peer), loaded_sha256="other"))
     with pytest.raises(ValueError, match="patch proof on rank 1"):
-        ascend_pair.collect_trace(task, plan, order, work / "profile")
+        paired_launcher.collect_trace(task, plan, order, work / "profile")
     (base / "train_entry.py").write_text("# never imports the declared patch\n")
     with pytest.raises(ValueError, match="launcher_exit"):
-        ascend_pair.run(task, plan, dict(order, run_id="R2"), tmp_path / "missing")
+        paired_launcher.run(task, plan, dict(order, run_id="R2"), tmp_path / "missing")
     assert "patch not loaded" in (tmp_path / "missing/launch.log").read_text()
 
 
 def test_loader_identity():
     rows = [dict(dp_rank=i, indices=[[i, i + 2]]) for i in range(2)]
     layout = dict(mbs=1, dense_dp=2, num_microbatches=2)
-    sig = ascend_pair.sample_digest(rows, layout, 0)
-    assert sig == ascend_pair.sample_digest(
+    sig = flagscale.sample_digest(rows, layout, 0)
+    assert sig == flagscale.sample_digest(
         [dict(dp_rank=0, indices=[[0, 1, 2, 3]])], dict(mbs=4, dense_dp=1, num_microbatches=1), 0
     )
     with pytest.raises(ValueError, match="missing global"):
-        ascend_pair.sample_digest(rows[:1], layout, 0)
+        flagscale.sample_digest(rows[:1], layout, 0)

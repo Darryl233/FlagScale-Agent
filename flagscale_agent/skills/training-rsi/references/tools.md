@@ -6,7 +6,7 @@
 
 | 操作 | 命令 | 输出或副作用 |
 |---|---|---|
-| 预检 | `python "$cli" preflight "$task" --root "$root/probe"` | 适用于支持预检的远端后端，只读探测，不提交训练 |
+| 预检 | `python "$cli" preflight "$task" --root "$root/probe"` | 适用于支持预检的执行方式，只读探测，不提交训练 |
 | 初始化 | `python "$cli" init "$task" --root "$exp"` | 新目录冻结输入和资源，创建账本，不提交训练 |
 | 状态 | `python "$cli" status "$exp"` | 启动次数、设备小时、未决运行 pending、未完成请求 unfinished、结果 |
 | 当前快照 | `python "$cli" snapshot "$exp"` | 输出当前任务、限制、观测、方案、反馈、对照和证据路径 |
@@ -16,11 +16,22 @@
 | 导出 | `python "$cli" export "$exp" --out "$root/delivery"` | 已结束的实验导出至新目录 |
 | 独立复跑 | `python "$cli" reproduce "$root/delivery/reproduce" --root "$root/fresh"` | 核对交付包摘要与配置，在新目录执行一次复跑 |
 
-命令返回码 0 表示工具完成。检查 JSON 中的 `valid`、`reason`、`deferred` 和 `outcome` 判断实验结果。返回码 1 表示结束时报告阻塞，2 表示输入、环境、权限或未决作业需要处理。耗时长的命令可使用原生后台 shell 和 `shell_jobs` 查询。先检查原进程、`status` 与回执，状态未知时禁止换编号重提。旧版自动搜索目录用创建它的版本恢复。
+命令返回码 0 表示工具完成。检查 JSON 中的 `valid`、`reason`、`deferred` 和 `outcome` 判断实验结果。返回码 1 表示结束时报告阻塞，2 表示输入、环境、权限或未决作业需要处理。耗时长的命令可使用原生后台 shell 和 `shell_jobs` 查询。先检查原进程、`status` 与回执，状态未知时禁止换编号重提。旧版任务目录和复跑包用创建它们的版本恢复。新旧版本不能同时申请设备。
 
 ## 任务与快照
 
-- 输入字段包括 `schema_version`、`task_id`、`cluster`、`model`、`data`、`initial_state`、`update`、`numerics` 和 `measurement`。可用 `model.spec`、`data.spec`、`update.spec`、`cluster.inventory` 引用受信任的 YAML。相对路径以任务文件为基准。可选 `guide` 为同目录 Markdown 文件名，首次加载时冻结。
+任务书使用 `schema_version: 2`。启动前按下表核对环境。工具只接受已安装的适配器及其支持的组合。任务书不能指定新的工具代码，也不能扩大本地授权范围。
+
+| 字段 | 用途 |
+|---|---|
+| `hardware` | `type` 选择设备接口，`model` 指定型号。按设备接口填写互联要求和计算 MFU 用的单卡峰值 `bf16_peak_tflops_per_device` |
+| `cluster` | `world_size` 为总 rank 数，`devices_per_node` 为每机设备数，`capacity_gib` 为单卡上限或按 rank 排列的上限。按需提供授权节点池 `hosts` |
+| `execution` | `type` 选择提交方式，另填该方式所需的运行环境、挂载目录或启动器 |
+| `framework` | `type` 选择训练参数和回执格式，另填框架根目录和入口模块，或指定受信任的训练模板 |
+
+`snapshot` 分别返回这四部分的可见信息。换设备或运行环境时使用新任务目录，重新预检、建立参考并测量基线。恢复沿用账本中冻结的输入和已绑定资源。不要修改旧账本或将跨环境结果视为配对数据。
+
+- 其余必填字段为 `task_id`、`model`、`data`、`initial_state`、`update`、`numerics` 和 `measurement`。可用 `model.spec`、`data.spec`、`update.spec`、`cluster.inventory` 引用受信任的 YAML。相对路径以任务文件为基准。可选 `guide` 为同目录 Markdown 文件名，首次加载时冻结。
 - `measurement.smoke_updates` 指定检查步数。`warmup_updates` 与 `timed_updates` 指定正式预热和计时长度，可另配短窗口 `measurement.screen`。`pairs` 和 `min_delta_ms` 是配对次数与最小步时差。
 - `budget.max_runs`、`wall_minutes`、`device_hours` 限制次数、分钟和设备小时。`search.estimate_s` 和 `timeout_s` 是单次预算估计和执行或查询时限。快照的 `limits` 和 `used` 提供限制与用量。
 - 工作单可含 `id`、`role`、`goal`、`plan_id`、`run_id`。用 `read_file` 读取快照 `files` 中的实际路径。键包括 `task/guide.md`、`config/<plan_id>`、`trace/<run_id>`、`history/<id>` 和 `source/<模块名>`。事件预览只显示部分条目。
@@ -60,7 +71,7 @@
 
 `points` 每项用唯一 `name`，填写 `source`（本次事件键或整次运行编号）、`observation`、`hypothesis`、`conditions`、`level`（distributed、model、kernel）和 `type`（memory、schedule、compute）。`requires`、`conflicts` 为机会名称数组。空数组可附补测请求，格式为 `capture` 的三个字段加 `reason`。
 
-`design` 的 `edits` 只写相对父方案的变化。有 `execution_options` 时，可用顶层 `layout` 改变六轴，且要给出 `estimate`，包含按 rank 排列的 `peak_gib`、整步 `step_ms`、`uncertainty_ms` 和推导依据 `basis`。其他后端依据授权开销上界和证据估算。已有补丁写入 `edits.patch`。新改动用顶层 `module` 和 `replacement` 提供授权模块名及完整替换文本，不同时指定已有补丁。
+`design` 的 `edits` 只写相对父方案的变化。有 `execution_options` 时，可用顶层 `layout` 改变六轴，且要给出 `estimate`，包含按 rank 排列的 `peak_gib`、整步 `step_ms`、`uncertainty_ms` 和推导依据 `basis`。其他框架适配器依据授权开销上界和证据估算。已有补丁写入 `edits.patch`。新改动用顶层 `module` 和 `replacement` 提供授权模块名及完整替换文本，不同时指定已有补丁。
 
 ## 核对结果
 

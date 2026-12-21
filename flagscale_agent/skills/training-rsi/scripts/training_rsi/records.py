@@ -8,6 +8,7 @@ import time
 import yaml
 
 from . import design, hints, layouts, patches
+from .environment import execution_spec, framework_adapter
 from .isolation import evidence_file, local_path
 from .state import Conflict, digest, publish
 from .task import require
@@ -23,7 +24,8 @@ class Records:
         self.task = state.task
         self.search = self.task["search"]
         self.measurement = self.task["measurement"]
-        self.h100 = self.task["cluster"]["backend"] == "h100_ssh"
+        self.execution = execution_spec(self.task)
+        self.framework = framework_adapter(self.task)
         self.reader = reader
 
     def freeze(self, plan):
@@ -134,7 +136,16 @@ class Records:
             id=key,
             task_id=self.task["task_id"],
             role=role,
-            backend=self.task["cluster"]["backend"],
+            hardware=select(
+                self.task["hardware"],
+                "type",
+                "model",
+                "bf16_peak_tflops_per_device",
+                "require_nvlink",
+                "require_rdma",
+            ),
+            execution=select(self.task["execution"], "type"),
+            framework=select(self.task["framework"], "type", "entry_module"),
             assignment=job,
             model=self.task["model"],
             update=self.task["update"],
@@ -144,12 +155,9 @@ class Records:
             global_batch_size=self.task["update"]["global_batch_size"],
             cluster=select(
                 self.task["cluster"],
-                "backend",
-                "platform",
                 "world_size",
                 "capacity_gib",
-                "gpus_per_node",
-                "bf16_peak_tflops_per_gpu",
+                "devices_per_node",
                 "topology",
             ),
             numerics=self.task["numerics"],
@@ -232,20 +240,19 @@ class Records:
                 assignment=select(job, "role", "plan_id", "run_id", "goal", "operation"),
             ),
         )
-        if self.h100:
+        if self.execution.pinned:
             facts = state.get("facts", "cluster") or {}
             if "inventory" in facts:
                 view["input_id"] = digest(facts["inventory"])
-            view["cluster"].update(select(facts, "nodes", "topology", "capabilities"))
-            view["execution_options"] = sorted(
-                layouts.SWITCHES
-                | layouts.ENV.keys()
-                | {"recompute", "moe_token_dispatcher_type", "attention_backend"}
+            view["cluster"].update(
+                select(facts, "nodes", "topology", "capabilities", "observed_model")
             )
+        if self.framework.LAYOUT_EDITS:
+            view["execution_options"] = sorted(self.framework.execution_options(self.task))
         if pid := job.get("plan_id"):
             plan = self.plan(pid)
             view["recompute"] = (
-                plan["edits"] if self.h100 else plan["config"]["train"]["model"]
+                plan["edits"] if self.framework.LAYOUT_EDITS else plan["config"]["train"]["model"]
             ).get("recompute")
             if role == "design":
                 view["prior_evidence"] = [
@@ -358,7 +365,7 @@ class Records:
             edits["patch"] = name
         layout = parent["layout"]
         if "layout" in answer:
-            require(self.h100, "layout changes unsupported on this backend")
+            require(self.framework.LAYOUT_EDITS, "layout changes unsupported for this framework")
             require(
                 isinstance(answer["layout"], dict)
                 and set(answer["layout"]) == set(layouts.FIELDS) | {"mbs"},
@@ -390,7 +397,7 @@ class Records:
         costs = []
         for key, value in edits.items():
             require(parent["edits"].get(key) != value, "unchanged edit")
-            if self.h100:
+            if self.framework.LAYOUT_EDITS:
                 continue
             matching = [s for s in trace.get("opportunities", []) if s.get("edits") == {key: value}]
             if matching:
@@ -402,7 +409,7 @@ class Records:
             else:
                 require(value is True, "missing cost for disabling a switch")
                 costs.append(dict(extra_gib=self.search.get("switch_extra_gib", {}).get(key)))
-        if self.h100:
+        if self.framework.LAYOUT_EDITS:
             # Preserve the model's claim separately from the measured cost. Never
             # count a speculative memory reduction on top of an observed peak.
             pred = design.estimate_candidate(self.task, measured[-1], answer)

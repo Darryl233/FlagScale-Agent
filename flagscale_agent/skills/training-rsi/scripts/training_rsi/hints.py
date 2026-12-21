@@ -17,9 +17,16 @@ def lookup(reader, task, phase, **scope):
         cluster = {
             k: v
             for k, v in task["cluster"].items()
-            if k in ("backend", "world_size", "capacity_gib", "gpus_per_node", "platform")
+            if k in ("world_size", "capacity_gib", "devices_per_node")
         }
-        query = dict(phase=phase, model=task["model"], cluster=cluster, **scope)
+        query = dict(
+            phase=phase,
+            model=task["model"],
+            cluster=cluster,
+            hardware={k: task["hardware"][k] for k in ("type", "model")},
+            framework=task["framework"]["type"],
+            **scope,
+        )
         hints = list(islice(reader(deepcopy(query)), 16))
         for item in hints:
             if not (item["id"] and item["version"] and item["suggestion"]):

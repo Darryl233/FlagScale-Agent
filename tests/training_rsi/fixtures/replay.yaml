@@ -1,5 +1,5 @@
 # Synthetic times and memory values, suitable for a CPU-only smoke test.
-schema_version: 1
+schema_version: 2
 task_id: tiny-recompute
 model: {seq_length: 128, precision: bf16, num_layers: 4, hidden_size: 64, num_attention_heads: 4}
 data: {mock_data: true}
@@ -9,7 +9,10 @@ numerics:
   reference: trusted_entry
   checks:
     - {metric: loss, atol: 0.001, rtol: 0.001}
-cluster: {backend: replay, world_size: 2, capacity_gib: [32, 32]}
+hardware: {type: simulated, model: SIMULATION}
+execution: {type: replay}
+framework: {type: flagscale}
+cluster: {world_size: 2, devices_per_node: 2, capacity_gib: [32, 32]}
 measurement: {warmup_updates: 1, timed_updates: 3, pairs: 3, min_delta_ms: 1}
 budget: {device_hours: 1, max_runs: 50}
 search:

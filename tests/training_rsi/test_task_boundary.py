@@ -7,8 +7,14 @@ from pathlib import Path
 
 import pytest
 import yaml
-from training_rsi import design, hints, layouts, microbench
+from training_rsi import cli, design, hints, layouts, microbench
 from training_rsi.adapters import replay
+from training_rsi.environment import (
+    environment_id,
+    execution_adapter,
+    framework_adapter,
+    hardware_adapter,
+)
 from training_rsi.records import Records
 from training_rsi.state import Conflict, State
 from training_rsi.task import load_task
@@ -26,7 +32,7 @@ def test_skill_does_not_ship_experiments():
         if path.suffix in (".yml", ".yaml"):
             assert path == root / "agents/openai.yaml"
         if path.suffix in (".md", ".py", ".yaml"):
-            text = path.read_text().lower()
+            text = (str(path.relative_to(root)) + "\n" + path.read_text()).lower()
             for literal in (
                 "qwen",
                 "10.8.1.",
@@ -35,6 +41,8 @@ def test_skill_does_not_ship_experiments():
                 "989.4",
                 "32768",
                 "910c",
+                "h100",
+                "h200",
             ):
                 assert literal not in text, (path, literal)
 
@@ -189,8 +197,11 @@ def test_task_controls_measurement_and_inputs(tmp_path, monkeypatch):
     data = yaml.safe_load((BRIEFS / "qwen36-h100/task.yaml").read_text())
     data.pop("guide")
     cluster = data["cluster"]
-    monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", str(Path(cluster["inputs_dir"]).parent))
-    cluster.update(world_size=4, gpus_per_node=2, bf16_peak_tflops_per_gpu=500)
+    monkeypatch.setenv(
+        "TRAINING_RSI_STORAGE_ROOT", str(Path(data["execution"]["inputs_dir"]).parent)
+    )
+    cluster.update(world_size=4, devices_per_node=2)
+    data["hardware"]["bf16_peak_tflops_per_device"] = 500
     data["model"].update(seq_length=2048, max_padding_length=2048)
     data["update"]["global_batch_size"] = 16
     data["data"]["min_sources"] = 1
@@ -211,10 +222,10 @@ def test_task_controls_measurement_and_inputs(tmp_path, monkeypatch):
     assert measurement_for(task, "retest")["timed_updates"] == 7
 
 
-@pytest.mark.parametrize("backend", ["ascend_pair", "h100_ssh"])
-def test_live_task_cannot_prescribe_layouts(tmp_path, backend):
+@pytest.mark.parametrize("execution", ["paired_launcher", "ssh_docker"])
+def test_live_task_cannot_prescribe_layouts(tmp_path, execution):
     data = yaml.safe_load(FIXTURE.read_text())
-    data["cluster"]["backend"] = backend
+    data["execution"]["type"] = execution
     path = tmp_path / "task.yaml"
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError, match="coordinator"):
@@ -276,3 +287,77 @@ def test_probe_uses_fresh_equivalent_inputs_and_incremental_peak():
         workspace=workspace,
     )
     assert result["workspace_bytes"] == [7, 7]
+
+
+def test_workload_and_environment_identities_are_independent(tmp_path, monkeypatch):
+    data = yaml.safe_load((BRIEFS / "qwen36-h100/task.yaml").read_text())
+    data.pop("guide")
+    monkeypatch.setenv(
+        "TRAINING_RSI_STORAGE_ROOT", str(Path(data["execution"]["inputs_dir"]).parent)
+    )
+
+    def resolve():
+        path = tmp_path / "task.yaml"
+        path.write_text(yaml.safe_dump(data))
+        return load_task(path)
+
+    original = resolve()
+    data["hardware"]["model"] = "NVIDIA H200"
+    new_device = resolve()
+    data["execution"]["container"] = "another-container"
+    new_container = resolve()
+    data["framework"]["entry_module"] = "flagscale.train.megatron.train_example"
+    new_entry = resolve()
+    assert original["workload_id"] == new_device["workload_id"] == new_container["workload_id"]
+    assert new_entry["workload_id"] != original["workload_id"]
+    assert len({environment_id(t) for t in [original, new_device, new_container, new_entry]}) == 4
+    for select in (hardware_adapter, execution_adapter, framework_adapter):
+        assert select(original) is select(new_device)
+    assert original["model"] == new_device["model"]
+
+
+@pytest.mark.parametrize(
+    "section,value,reason",
+    [
+        ("execution", "os", "unsupported execution.type"),
+        ("hardware", "adapters.cuda", "unsupported hardware.type"),
+        ("framework", "../megatron", "unsupported framework.type"),
+        ("execution", "paired_launcher", "incompatible hardware"),
+        ("hardware", "ascend", "incompatible hardware"),
+        ("framework", "flagscale", "incompatible framework"),
+    ],
+)
+def test_unsupported_environments_rejected_before_discovery(
+    tmp_path, monkeypatch, section, value, reason
+):
+    from training_rsi.adapters import resource_pool
+
+    monkeypatch.setattr(resource_pool, "ssh", lambda *a, **k: pytest.fail("must not connect"))
+    data = yaml.safe_load((BRIEFS / "qwen36-h100/task.yaml").read_text())
+    data.pop("guide")
+    data[section]["type"] = value
+    path = tmp_path / "task.yaml"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match=reason):
+        load_task(path)
+
+
+def test_old_schema_cannot_resume_or_initialize(tmp_path, capsys):
+    data = yaml.safe_load(FIXTURE.read_text())
+    data["schema_version"] = 1
+    data["cluster"]["backend"] = "replay"
+    for section in ("hardware", "execution", "framework"):
+        data.pop(section)
+    path = tmp_path / "task.yaml"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="schema_version 2"):
+        load_task(path)
+    root = tmp_path / "old"
+    with closing(State(root, data)) as state:
+        state.put("requests", "pending", dict(id="pending"))
+    assert cli.main(["status", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out)["unfinished"] == ["pending"]
+    assert cli.main(["resume", str(root)]) == 2
+    assert "schema_version 2" in capsys.readouterr().err
+    with closing(State(root)) as state:
+        assert not state.rows("orders")

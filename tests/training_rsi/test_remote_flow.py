@@ -1,4 +1,4 @@
-"""Run the H100 CLI end to end with explicit tool requests and synthetic hardware receipts."""
+"""Exercise the same remote lifecycle with multiple task-declared device models."""
 
 import json
 from contextlib import closing
@@ -8,7 +8,7 @@ from uuid import UUID
 import pytest
 import yaml
 from training_rsi import cli
-from training_rsi.adapters import h100_pool, h100_ssh
+from training_rsi.adapters import resource_pool, ssh_docker
 from training_rsi.runner import Pending
 from training_rsi.state import State, publish, read
 
@@ -24,8 +24,8 @@ class Hardware:
     def discover(self, task, root):
         cluster = task["cluster"]
         nodes = cluster["hosts"][1::2]
-        if "reproduce_nodes" in cluster:
-            assert cluster["reproduce_nodes"] == nodes
+        if "reproduce_nodes" in task["execution"]:
+            assert task["execution"]["reproduce_nodes"] == nodes
         return dict(
             nodes=nodes,
             devices=self.devices,
@@ -37,8 +37,8 @@ class Hardware:
         root = work.parents[1]
         assert read(root / "orders" / order["order_id"] / "order.json") == order
         assert order["devices"] == self.devices and order["experiment_id"]
-        ticket = h100_ssh.ticket_for(root, order)
-        h100_pool.acquire(root, self.devices, ticket)
+        ticket = ssh_docker.ticket_for(root, order)
+        resource_pool.acquire(root, self.devices, ticket)
         self.orders.append(order)
         kind = order["kind"]
         ms = 800 if plan["parent_plan_id"] else {1: 1000, 2: 900, 4: 850}[plan["layout"]["mbs"]]
@@ -100,10 +100,12 @@ class Hardware:
 def hardware(monkeypatch, tmp_path):
     monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", "/public-nvme/flagscale/liyuzhuo")
     hw = Hardware()
-    monkeypatch.setattr(h100_pool, "LOCK_DIR", tmp_path / "locks")
-    monkeypatch.setattr(h100_pool, "ssh", lambda *a, **k: pytest.fail("no live SSH in this test"))
-    monkeypatch.setattr(h100_ssh, "discover", hw.discover)
-    monkeypatch.setattr(h100_ssh, "execute", hw.execute)
+    monkeypatch.setattr(resource_pool, "LOCK_DIR", tmp_path / "locks")
+    monkeypatch.setattr(
+        resource_pool, "ssh", lambda *a, **k: pytest.fail("no live SSH in this test")
+    )
+    monkeypatch.setattr(ssh_docker, "discover", hw.discover)
+    monkeypatch.setattr(ssh_docker, "execute", hw.execute)
     return hw
 
 
@@ -200,10 +202,18 @@ class Session:
         )
 
 
-def test_h100_search_to_independent_reproduction(hardware, tmp_path, capsys):
+@pytest.mark.parametrize("model,peak", [("NVIDIA H100", 989.4), ("NVIDIA H200", 500.0)])
+def test_remote_search_to_independent_reproduction(hardware, tmp_path, capsys, model, peak):
     root, out, independent = [tmp_path / name for name in ("search", "out", "independent")]
-    session = Session(root, capsys)
+    brief = yaml.safe_load(TASK.read_text())
+    # Synthetic peak to prove MFU is sourced from the task, not a model lookup.
+    brief["hardware"].update(model=model, bf16_peak_tflops_per_device=peak)
+    (tmp_path / brief["guide"]).write_text("Test guide")
+    path = tmp_path / "task.yaml"
+    path.write_text(yaml.safe_dump(brief))
+    session = Session(root, capsys, path)
     initial = session.snapshot()
+    assert initial["hardware"]["model"] == model
     assert not initial["plans"] and "layout_examples" not in initial
     assert len(initial["cluster"]["nodes"]) == 4
     assert Path(initial["files"]["task/guide.md"]).is_file()
@@ -274,7 +284,9 @@ def test_h100_search_to_independent_reproduction(hardware, tmp_path, capsys):
         assert state.rows("opportunities")[0]["source"] == "rank-8/step-4/op-0"
     assert cli.main(["export", str(root), "--out", str(out)]) == 0
     metrics = read(out / "comparison/metrics.json")
-    assert metrics["platform"] == "NVIDIA H100" and metrics["world_size"] == 32
+    assert metrics["platform"] == model and metrics["world_size"] == 32
+    assert metrics["bf16_peak_tflops_per_device"] == peak
+    assert metrics["measurements"][-1]["mfu_pct"] == pytest.approx(125 / peak * 100)
     assert metrics["device_hours"] == pytest.approx(
         sum(r["device_seconds"] for r in metrics["measurements"]) / 3600
     )
@@ -294,7 +306,7 @@ def test_h100_search_to_independent_reproduction(hardware, tmp_path, capsys):
     bundle = out / "reproduce"
     reference = read(bundle / "reference.json")
     assert reference["run_id"] == formal and len(reference["updates"]) == 100
-    assert len(read(bundle / "task.json")["cluster"]["reproduce_nodes"]) == 4
+    assert len(read(bundle / "task.json")["execution"]["reproduce_nodes"]) == 4
     launches = len(hardware.orders)
     assert cli.main(["reproduce", str(bundle), "--root", str(independent)]) == 0
     assert len(hardware.orders) == launches + 1
@@ -319,7 +331,7 @@ def test_h100_search_to_independent_reproduction(hardware, tmp_path, capsys):
 @pytest.mark.parametrize(
     "single,expected", [(True, "blocked_no_baseline"), (False, "blocked_reference")]
 )
-def test_h100_insufficient_evidence_cannot_ship(hardware, tmp_path, capsys, single, expected):
+def test_remote_insufficient_evidence_cannot_ship(hardware, tmp_path, capsys, single, expected):
     root, out = tmp_path / "search", tmp_path / "out"
     session = Session(root, capsys)
     first = session.first_screen()
@@ -353,7 +365,7 @@ def test_resume_only_completes_the_interrupted_measurement(hardware, tmp_path, c
         hardware.execute(*args)
         raise Pending("connection lost after writing receipt")
 
-    monkeypatch.setattr(h100_ssh, "execute", disconnect)
+    monkeypatch.setattr(ssh_docker, "execute", disconnect)
     session.apply("smoke", "measure", "verify startup", plan_id=plan, kind="smoke", expected=2)
     run = hardware.orders[0]["run_id"]
     pending = session.snapshot()

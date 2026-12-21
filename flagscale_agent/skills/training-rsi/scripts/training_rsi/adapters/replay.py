@@ -80,3 +80,23 @@ def run(task, plan, order, work):
             elapsed_ms=value * m["timed_updates"],
         ),
     )
+
+
+def prepare_task(task, base):
+    from ..task import load_yaml, require
+
+    require(set(task["execution"]) == {"type"}, "unexpected replay configuration")
+    require("template" not in task["framework"], "fixtures use embedded templates only")
+    if isinstance(task["replay"], str):
+        task["replay"] = load_yaml(base / task["replay"])
+    require(task["replay"], "replay requires an explicit fixture")
+
+
+def discover(task, root):
+    return task["cluster"]
+
+
+def execute(task, plan, order, work):
+    from ..state import publish
+
+    publish(work / "receipt.json", run(task, plan, order, work))

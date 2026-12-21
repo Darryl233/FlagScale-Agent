@@ -29,9 +29,16 @@ def load_yaml(path):
 
 def load_task(path: Path):
     task = load_yaml(path)
-    require(
-        task["schema_version"] == 1 and task["task_id"], "expected schema_version 1 and task_id"
+    from .environment import (
+        check_protocol,
+        check_schema,
+        execution_adapter,
+        execution_spec,
+        framework_adapter,
     )
+
+    check_schema(task)
+    require(task.get("task_id"), "missing task_id")
     for name in ("model", "data", "update", "cluster"):
         obj = task[name]
         spec = obj.pop("inventory" if name == "cluster" else "spec", {})
@@ -41,53 +48,33 @@ def load_task(path: Path):
         task[name] = {**spec, **obj}
         require(task[name], f"missing {name} constraints")
     c = task["cluster"]
-    require(c["backend"] in ("replay", "ascend_pair", "h100_ssh"), "unknown backend")
+    require(
+        not set(c) - {"world_size", "devices_per_node", "capacity_gib", "hosts", "topology"},
+        "unknown cluster field, separate hardware, execution and framework",
+    )
+    width = number(c["devices_per_node"], "devices_per_node", integer=True, minimum=1)
     world = number(c["world_size"], "world_size", integer=True, minimum=1)
+    require(world % width == 0, "world_size must be divisible by devices_per_node")
     cap = c["capacity_gib"]
     if not isinstance(cap, list):
         cap = [cap] * world
     require(len(cap) == world, "one capacity per rank required")
     c["capacity_gib"] = [number(x, "capacity_gib", minimum=0.001) for x in cap]
-    h100 = c["backend"] == "h100_ssh"
-    if c["backend"] != "replay":
+    execution = execution_spec(task)
+    if not execution.simulated:
         require("layouts" not in task.get("search", {}), "coordinator must propose initial layouts")
-    if h100:
-        from .adapters.h100_pool import validate_cluster
-        from .adapters.h100_training import validate_workload
-
-        validate_cluster(c)
-        validate_workload(task)
-        require("reproduce_nodes" not in c and "origin_id" not in c, "reserved for reproduction")
-        number(c["bf16_peak_tflops_per_gpu"], "BF16 peak per GPU", minimum=1e-9)
         require("replay" not in task and "template" not in task, "no previous run or template")
-        require("template" not in c, "no previous template")
-        require(
-            task["initial_state"]["mode"] == "init", "H100 cold start needs random initialization"
-        )
-        require(not task["data"].get("mock_data"), "mock data cannot establish a baseline")
-        number(task["data"].get("min_sources", 1), "min_sources", integer=True, minimum=1)
-        manifest = task["data"]["manifest"]
-        require(
-            isinstance(manifest, str)
-            and Path(manifest).name == manifest
-            and manifest.endswith(".json"),
-            "invalid input manifest",
-        )
-    elif c["backend"] == "ascend_pair":
-        require(world % 2 == 0, "ascend_pair needs equal ranks on both hosts")
-        launcher = (path.parent / c["launcher"]).resolve(strict=True)
-        c["launcher"] = str(launcher)
-        template = (
-            (path.parent / c["template"])
-            if "template" in c
-            else launcher.parent / "baseline/train.yaml"
-        )
-        task["template"] = load_yaml(template)
-        require("replay" not in task, "replay data forbidden for live tasks")
-    else:
-        if isinstance(task["replay"], str):
-            task["replay"] = load_yaml(path.parent / task["replay"])
-        require(task["replay"], "replay requires an explicit fixture")
+    check_protocol(task)
+    hardware = task["hardware"]
+    model = hardware.get("model")
+    require(
+        isinstance(model, str) and model.strip() and model.isprintable(), "invalid hardware.model"
+    )
+    require(
+        not {"reproduce_nodes", "origin_id"} & task["execution"].keys(), "reserved for reproduction"
+    )
+    execution_adapter(task).prepare_task(task, path.parent)
+    framework_adapter(task).prepare_task(task, path.parent)
     number(task["model"]["seq_length"], "seq_length", integer=True, minimum=1)
     number(task["update"]["global_batch_size"], "GBS", integer=True, minimum=1)
     require(task["model"]["precision"] in ("bf16", "fp16", "fp32"), "unsupported precision")
@@ -119,8 +106,6 @@ def load_task(path: Path):
             smoke <= sum(short.values()) <= m["warmup_updates"] + m["timed_updates"],
             "screen must cover smoke updates and fit the formal window",
         )
-    if h100:
-        require("screen" in m, "H100 requires a separate screening window")
     number(m["pairs"], "pairs", integer=True, minimum=2)
     number(m.setdefault("min_delta_ms", 0), "min_delta_ms")
     require(task["numerics"]["reference"] == "trusted_entry", "expected trusted_entry reference")
@@ -131,18 +116,13 @@ def load_task(path: Path):
     for check in checks:
         for field in ("rtol", "atol"):
             number(check[field], field)
-    if h100:
-        require(
-            len(checks) == 1 and checks[0]["metric"] == "loss",
-            "invalid H100 loss check",
-        )
     for key, val in task.get("budget", {}).items():
         require(key in ("wall_minutes", "device_hours", "max_runs"), f"unknown budget {key}")
         number(val, key, integer=key == "max_runs")
     s = task.setdefault("search", {})
     # Freeze only explicitly supplied training modules. No model-provided file paths.
-    if h100:
-        number(s.setdefault("allocation_wait_s", 60), "allocation_wait_s", integer=True)
+    number(s.setdefault("allocation_wait_s", 0), "allocation_wait_s", integer=True)
+    if not execution.simulated:
         for group in ("sources", "editable_modules", "patches"):
             for spec in s.get(group, {}).values():
                 source = Path(spec["source"])
@@ -153,7 +133,7 @@ def load_task(path: Path):
                     and (base / source).resolve(strict=True) == base / source
                     and (base / source).is_file()
                     and (base / source).stat().st_nlink == 1,
-                    "H100 source must be a local file within the task directory",
+                    "source must be a local file within the task directory",
                 )
     for group in ("sources", "editable_modules"):
         for module, spec in s.get(group, {}).items():
@@ -195,7 +175,7 @@ def load_task(path: Path):
         ("max_candidates", 4),
         ("max_depth", 4),
         ("max_decisions", 64),
-        ("timeout_s", 21600 if h100 else 1800),
+        ("timeout_s", 1800),
     ):
         number(s.setdefault(key, default), key, integer=True, minimum=1)
     require(s["min_layouts"] <= s["max_layouts"], "min_layouts exceeds max_layouts")
@@ -209,8 +189,9 @@ def load_task(path: Path):
         "invalid profile_ranks",
     )
     workload = {k: task[k] for k in ("model", "data", "update", "initial_state", "numerics")}
-    if h100:
-        workload["entry"] = {k: c[k] for k in ("framework_root", "entry_module")}
+    workload["framework"] = task["framework"]
+    if "template" in task:
+        workload["template"] = task["template"]
     task["workload_id"] = digest(workload)
     if "guide" in task:
         # Only the operator can opt into one task-local document. Snapshot its

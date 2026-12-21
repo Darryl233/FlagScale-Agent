@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from .adapters import replay
+from .environment import check_protocol, execution_adapter
 from .state import Conflict, digest, publish, read
 from .task import number, require
 from .verify import measurement_for, validate_run
@@ -26,15 +26,15 @@ class BudgetExhausted(RuntimeError):
 
 
 def supervise(work):
-    from .adapters import ascend_pair
-
     job = read(work / "job.json")
+    require(check_protocol(job["task"]).supervised, "not a supervised job")
+    driver = execution_adapter(job["task"])
     t0 = time.monotonic()
     try:
-        raw = ascend_pair.run(job["task"], job["plan"], job["order"], work)
+        raw = driver.run(job["task"], job["plan"], job["order"], work)
     except Exception as e:
         raw = {"status": "failed", "reason": f"{type(e).__name__}: {e}"}
-    raw["device_seconds"] = ascend_pair.device_seconds(
+    raw["device_seconds"] = driver.device_seconds(
         work, time.monotonic() - t0, job["task"]["cluster"]["world_size"]
     )
     publish(work / "receipt.json", raw)
@@ -44,8 +44,8 @@ class ExperimentWorker:
     def __init__(self, state):
         self.state = state
         self.task = state.task
-        self.backend = self.task["cluster"]["backend"]
-        self.live = self.backend != "replay"
+        self.execution = check_protocol(self.task)
+        self.driver = execution_adapter(self.task)
 
     def affordable(self, n):
         status = self.state.status()
@@ -87,7 +87,7 @@ class ExperimentWorker:
                 reference=reference,
                 **fields,
             )
-            if self.backend == "h100_ssh":
+            if self.execution.pinned:
                 order["devices"] = state.get("facts", "cluster")["devices"]
                 order["measurement"] = measurement_for(self.task, order)
                 order["experiment_id"] = state.get("refs", "experiment_id")
@@ -119,20 +119,13 @@ class ExperimentWorker:
         publish(state.root / "orders" / order["order_id"] / "order.json", order)
         receipt = work / "receipt.json"
         if not receipt.exists():
-            if self.backend == "h100_ssh":
-                from .adapters import h100_ssh
-
-                h100_ssh.execute(self.task, plan, order, work)
-            elif self.live:
+            if self.execution.supervised:
                 self.launch(work, order, plan)
             else:
-                publish(receipt, replay.run(self.task, plan, order, work))
-        if self.backend == "h100_ssh":
-            # The terminal receipt is durable before the group is released.
-            # Retry release if the Mac disconnected in between.
-            from .adapters import h100_ssh
-
-            h100_ssh.release_completed(work, order)
+                self.driver.execute(self.task, plan, order, work)
+        if self.execution.pinned:
+            # Retry release if the submitting process disconnected after the terminal receipt.
+            self.driver.release_completed(work, order)
         return self.record(order, plan, read(receipt))
 
     def launch(self, work, order, plan):
@@ -177,7 +170,7 @@ class ExperimentWorker:
             receipt_digest=digest(raw),
             device_seconds=number(raw["device_seconds"], "device_seconds"),
         )
-        if self.backend == "h100_ssh" and raw.get("errors"):
+        if raw.get("errors"):
             result["diagnostics"] = raw["errors"][:4]
         try:
             result.update(validate_run(self.task, plan, order, raw, reference), valid=True)

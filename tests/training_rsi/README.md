@@ -1,6 +1,6 @@
 # TrainingRSI 离线回归
 
-[offline.py](offline.py) 只接受 `cluster.backend: replay` 的测试任务。它用固定顺序回放合成数据，覆盖候选生成、配对复测和中断恢复，不需要 GPU、SSH 或模型服务。真实实验的参数和决策由实验任务书和 Agent 提供。不要将 [fixtures/replay.yaml](fixtures/replay.yaml) 的配置、耗时或优化建议带入真实实验。
+[offline.py](offline.py) 只接受 `execution.type: replay` 的测试任务。它用固定顺序回放合成数据，覆盖候选生成、配对复测和中断恢复，不需要 GPU、SSH 或模型服务。真实实验的参数和决策由实验任务书和 Agent 提供。不要将 [fixtures/replay.yaml](fixtures/replay.yaml) 的配置、耗时或优化建议带入真实实验。
 
 从仓库根目录运行 `python -m pytest -q tests/training_rsi` 可执行整个测试集。单独验证回放时，先用测试入口启动，再用 Skill 入口查看记录、导出和独立复跑。
 

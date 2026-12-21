@@ -1,7 +1,6 @@
 """Exercise the standalone observer with a tiny CPU implementation of the training API."""
 
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -9,7 +8,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from training_rsi.adapters import h100_observe as observer, observe
+from training_rsi.adapters import (
+    cuda_observe as device,
+    megatron,
+    megatron_observe as observer,
+    observe,
+)
 
 
 class Tensor:
@@ -60,17 +64,29 @@ def test_capture_validation():
         with pytest.raises(RuntimeError):
             observer.capture_window(dict(cfg, capture=dict(cfg["capture"], **change)), 0, 8)
     with pytest.raises(RuntimeError, match="no CUDA"):
-        observer.hotspots([SimpleNamespace(device_type="DeviceType.CPU")])
+        device.hotspots([SimpleNamespace(device_type="DeviceType.CPU")])
     with pytest.raises(RuntimeError, match="UUID"):
-        observer.gpu_uuid(SimpleNamespace())
+        device.gpu_uuid(SimpleNamespace())
 
 
 @pytest.fixture
 def job(tmp_path):
-    # Use the same two copied files that torchrun executes on every node.
-    for module in (observer, observe):
-        shutil.copy(module.__file__, tmp_path)
     tree = tmp_path / "FlagScale"
+    task = dict(
+        hardware=dict(
+            type="cuda",
+            model="NVIDIA H200",
+            bf16_peak_tflops_per_device=990.0,
+            require_nvlink=True,
+            require_rdma=True,
+        ),
+        framework=dict(
+            type="megatron", root=str(tree), entry_module="flagscale.train.megatron.train_text"
+        ),
+    )
+    # Use exactly the sources the execution adapter will deploy.
+    for name, source in megatron.deployment(task)["files"].items():
+        (tmp_path / name).write_text(source)
     for name in (
         "flagscale/train/megatron",
         "megatron/training",
@@ -81,6 +97,7 @@ def job(tmp_path):
             current /= part
             current.mkdir(parents=True)
             (current / "__init__.py").touch()
+    (tree / "device_observe.py").write_text("raise RuntimeError('shadowed device probe')")
     (tree / "torch/__init__.py").write_text(
         """
 from contextlib import nullcontext
@@ -175,9 +192,10 @@ train([Model()])
 """
     )
     return dict(
-        entrypoint=str(entry),
-        framework_root=str(tree),
-        entry_module="flagscale.train.megatron.train_text",
+        entrypoint=megatron.entrypoint(task),
+        entry_sha256=observe.file_hash(entry),
+        framework_root=task["framework"]["root"],
+        entry_module=task["framework"]["entry_module"],
         warmup=1,
         count=3,
         fields=["attention_backend", "seq_length"],
@@ -190,9 +208,9 @@ def launch(folder, job, *, workers=0):
     node = folder / "node0"
     node.mkdir(exist_ok=True)
     return subprocess.run(
-        [sys.executable, "-B", str(folder / "h100_observe.py"), "--test-arg"],
+        [sys.executable, "-B", str(folder / "training_entry.py"), "--test-arg"],
         cwd=node,
-        env=dict(OMP_NUM_THREADS="4", TEST_WORKERS=str(workers)),
+        env=dict(OMP_NUM_THREADS="4", TEST_WORKERS=str(workers), PYTHONPATH=job["framework_root"]),
         capture_output=True,
         text=True,
         timeout=20,
@@ -246,6 +264,7 @@ def test_reject_nonzero_workers_without_receipt(tmp_path, job):
 
 def test_missing_training_hook_does_not_publish(tmp_path, job):
     Path(job["entrypoint"]).write_text("pass\n")
+    job["entry_sha256"] = observe.file_hash(job["entrypoint"])
     result = launch(tmp_path, job)
     assert result.returncode and "train() not reached" in result.stderr
     assert not list(tmp_path.glob("rank_*.json"))
@@ -269,6 +288,52 @@ def test_only_designated_module_under_framework_root(tmp_path, job, bad):
         job["framework_root"] = str(tmp_path)
     with pytest.raises(RuntimeError, match="entry|module"):
         observer.training_entry(job)
+
+
+def test_changed_entry_is_rejected_before_import(tmp_path, job):
+    Path(job["entrypoint"]).write_text("raise AssertionError('unexpected import')\n")
+    result = launch(tmp_path, job)
+    assert result.returncode and "entrypoint digest mismatch" in result.stderr
+    assert "unexpected import" not in result.stderr
+    assert not list(tmp_path.glob("rank_*.json"))
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("original", "wrong base version"),
+        ("variant", "bad overlay digest"),
+        ("missing", "patch not loaded"),
+        ("changed", "loaded patch changed"),
+    ],
+)
+def test_only_measured_patch_is_accepted(tmp_path, job, failure, message):
+    entry = Path(job["entrypoint"])
+    original = entry.with_name("layer.py")
+    variant = tmp_path / "variant.py"
+    variant.write_text("value=2\n")
+    job["patch"] = dict(
+        module="flagscale.train.megatron.layer",
+        original_sha256=observe.file_hash(original),
+        patched_sha256=observe.file_hash(variant),
+    )
+    if failure == "original":
+        original.write_text("value=0\n")
+    elif failure == "variant":
+        variant.write_text("value=3\n")
+    elif failure == "missing":
+        job["patch"]["module"] = "flagscale.train.megatron.unused"
+    elif failure == "changed":
+        entry.write_text(
+            entry.read_text().replace(
+                "train([Model()])",
+                "from pathlib import Path\nfrom . import layer\nPath(layer.__file__).write_text('value=4')\ntrain([Model()])",
+            )
+        )
+        job["entry_sha256"] = observe.file_hash(entry)
+    result = launch(tmp_path, job)
+    assert result.returncode and message in result.stderr
+    assert not list(tmp_path.glob("rank_*.json"))
 
 
 def test_no_general_environment_access(tmp_path, job):

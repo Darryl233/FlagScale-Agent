@@ -87,10 +87,10 @@ def test_fixture_entrypoint_is_standalone_and_replay_only(tmp_path):
     assert json.loads(subprocess.check_output(cmd, cwd=tmp_path, timeout=30)) == first
     live = tmp_path / "live.yaml"
     payload = yaml.safe_load(EXAMPLE.read_text())
-    for backend in ("h100_ssh", "ascend_pair"):
-        payload["cluster"]["backend"] = backend
+    for execution in ("ssh_docker", "paired_launcher"):
+        payload["execution"]["type"] = execution
         publish(live, payload)
-        refused = tmp_path / backend
+        refused = tmp_path / execution
         assert offline_main([str(live), "--root", str(refused)]) == 2
         assert not refused.exists()
 

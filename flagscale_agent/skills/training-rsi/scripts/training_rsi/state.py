@@ -119,7 +119,11 @@ class State:
         pending = [o["run_id"] for o in self.rows("orders") if o["run_id"] not in finished]
         return dict(
             task_id=self.task["task_id"],
-            backend=self.task["cluster"]["backend"],
+            schema_version=self.task["schema_version"],
+            hardware=self.task.get("hardware", {}).get("type"),
+            platform=self.task.get("hardware", {}).get("model"),
+            execution=self.task.get("execution", {}).get("type"),
+            framework=self.task.get("framework", {}).get("type"),
             phase=self.rows("decisions")[-1]["action"] if self.rows("decisions") else "new",
             runs=len(runs),
             pending=pending,

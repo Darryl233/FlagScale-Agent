@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from statistics import mean, pstdev
 
+from .environment import execution_spec, framework_adapter
 from .state import digest
 from .task import number, require
 
@@ -32,7 +33,7 @@ def measurement_for(task, kind):
 
 
 def _identity(task, order, receipt, reference):
-    h100 = task["cluster"]["backend"] == "h100_ssh"
+    framework = framework_adapter(task)
     devices = receipt["devices"]
     require(
         isinstance(devices, list)
@@ -42,11 +43,10 @@ def _identity(task, order, receipt, reference):
         "missing_rank",
     )
     keys = ["workload_id", "devices", "environment", "initial_id"]
-    if h100:
-        keys.extend(("entry_id", "tokenizer_id"))
-        for source in (task["cluster"], order):
-            if "devices" in source:
-                require(devices == source["devices"], "devices_mismatch")
+    keys.extend(framework.IDENTITY_FIELDS)
+    for source in (task["cluster"], order):
+        if "devices" in source:
+            require(devices == source["devices"], "devices_mismatch")
     for key in keys:
         require(receipt.get(key), f"missing_identity_{key}")
         if reference is not None:
@@ -56,7 +56,7 @@ def _identity(task, order, receipt, reference):
 
 def _reference_updates(task, stage, order, reference, count):
     if reference is None:
-        if task["cluster"]["backend"] == "h100_ssh":
+        if not execution_spec(task).simulated:
             require(stage in {"smoke", "screen_reference", "reference"}, "missing_reference")
         return None
     require(
@@ -90,9 +90,9 @@ def validate_run(task, plan, order, receipt, reference=None):
         ("config_id", plan["config_id"]),
     ):
         require(receipt[key] == expected, f"{key}_mismatch")
-    h100 = task["cluster"]["backend"] == "h100_ssh"
+    framework = framework_adapter(task)
     stage = _stage(order)
-    if h100 or stage != "profile":
+    if framework.PROFILE_UPDATES or stage != "profile":
         identity = _identity(task, order, receipt, reference)
         require(digest(receipt["layout"]) == digest(plan["layout"]), "layout_not_applied")
         require(digest(receipt["edits"]) == digest(plan["edits"]), "change_not_applied")
@@ -103,9 +103,8 @@ def validate_run(task, plan, order, receipt, reference=None):
             "incomplete_capture",
         )
         require(receipt.get("trace"), "empty_trace")
-        # Ascend trace exports and synthetic fixtures contain no training rows.
-        # H100 profiles do, so verify them against the short numerical reference.
-        if not h100:
+        # Trace-only exports have no update rows. Other profiles must pass the same checks as a trial.
+        if not framework.PROFILE_UPDATES:
             return {"trace": receipt["trace"]}
     else:
         require(receipt["profiler"] is False, "profiled_timing")
@@ -126,7 +125,7 @@ def validate_run(task, plan, order, receipt, reference=None):
     gbs = task["update"]["global_batch_size"]
     errors = {}
     checks = task["numerics"]["checks"]
-    if h100:
+    if framework.MASK_ID:
         require(any(c["metric"] == "loss" for c in checks), "missing_loss_check")
     for i, row in enumerate(updates):
         require(
@@ -135,13 +134,14 @@ def validate_run(task, plan, order, receipt, reference=None):
         )
         require(row["sample_id"], "missing_sample_identity")
         number(row["tokens"], "effective_tokens", integer=True, minimum=1)
-        if h100:
+        if framework.MASK_ID:
             require(row.get("mask_id"), "missing_mask_identity")
             require(row["tokens"] <= gbs * task["model"]["seq_length"], "invalid_effective_tokens")
-            number(row.get("tflops_per_gpu"), "tflops_per_gpu", minimum=0)
+        if framework.THROUGHPUT:
+            number(row.get(framework.THROUGHPUT), framework.THROUGHPUT, minimum=0)
         if targets is not None:
             ref = targets[i]
-            if h100:
+            if framework.MASK_ID:
                 require(row["mask_id"] == ref.get("mask_id"), "mask_id_mismatch")
             require(
                 (row["sample_id"], row["tokens"]) == (ref["sample_id"], ref["tokens"]),
@@ -178,12 +178,13 @@ def validate_run(task, plan, order, receipt, reference=None):
     )
     elapsed = number(win["elapsed_ms"], "elapsed_ms", minimum=0.000001)
     times = [number(u["step_ms"], "step_ms", minimum=0.000001) for u in updates[start:]]
-    if h100:
-        throughput = mean(u["tflops_per_gpu"] for u in updates[start:])
+    if framework.THROUGHPUT:
+        throughput = mean(u[framework.THROUGHPUT] for u in updates[start:])
         peak = number(
-            task["cluster"]["bf16_peak_tflops_per_gpu"], "BF16 peak per GPU", minimum=1e-9
+            task["hardware"]["bf16_peak_tflops_per_device"], "BF16 peak per device", minimum=1e-9
         )
-        result.update(tflops_per_gpu=throughput, mfu_pct=100 * throughput / peak)
+        result[framework.THROUGHPUT] = throughput
+        result["mfu_pct"] = 100 * throughput / peak
     # Exclude elapsed time and layout: these may legitimately differ across arms.
     phase = "screen" if stage in SHORT_RUNS else "formal"
     workload = [(r["sample_id"], r["tokens"], r.get("mask_id")) for r in updates]

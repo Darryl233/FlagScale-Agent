@@ -1,10 +1,10 @@
-"""Megatron dense and expert groups must each tile the same device set."""
+"""Dense and expert groups must each tile the same device set."""
 
 from __future__ import annotations
 
-import re
 from copy import deepcopy
 
+from .environment import framework_adapter
 from .state import digest
 from .task import number, require
 
@@ -15,67 +15,6 @@ FIELDS = {
     "ep": "expert_model_parallel_size",
     "etp": "expert_tensor_parallel_size",
 }
-
-# Supported execution choices, never suggested initial values. Input identity,
-# training semantics, profiler controls and launcher arguments are not editable.
-SWITCHES = {
-    "sequence_parallel",
-    "use_distributed_optimizer",
-    "optimizer_cpu_offload",
-    "use_precision_aware_optimizer",
-    "moe_grouped_gemm",
-    "moe_permute_fusion",
-    "moe_shared_expert_overlap",
-    "cross_entropy_loss_fusion",
-    "overlap_grad_reduce",
-    "overlap_param_gather",
-    "tp_comm_overlap",
-}
-ENV = {
-    "NCCL_IB_HCA": r"[=]?[a-zA-Z0-9_]+(?::[0-9]+)?(?:,[a-zA-Z0-9_]+(?::[0-9]+)?)*",
-    "NCCL_PROTO": r"(?:LL|LL128|Simple)",
-    "NCCL_MIN_NCHANNELS": r"[1-9][0-9]?",
-    "NCCL_MAX_NCHANNELS": r"[1-9][0-9]?",
-    "NCCL_IB_QPS_PER_CONNECTION": r"[1-9][0-9]?",
-    "OMP_NUM_THREADS": r"[1-9][0-9]{0,2}",
-    "CUDA_DEVICE_MAX_CONNECTIONS": r"[1-9]|[12][0-9]|3[0-2]",
-}
-
-
-def check_execution(layout, edits):
-    for k, v in edits.items():
-        if k in SWITCHES:
-            require(type(v) is bool, f"invalid boolean {k}")
-        elif k in ENV:
-            require(isinstance(v, str) and re.fullmatch(ENV[k], v), f"invalid environment {k}")
-        elif k == "recompute":
-            require(v in ("full", "selective", "none"), "invalid recompute mode")
-        elif k == "moe_token_dispatcher_type":
-            require(v in ("alltoall", "allgather"), "unsupported dispatcher")
-        elif k == "attention_backend":
-            require(v in ("auto", "fused", "flash", "unfused"), "invalid attention backend")
-        else:
-            require(k == "patch", f"unknown execution option {k}")
-    if edits.get("overlap_param_gather"):
-        require(
-            edits.get("use_distributed_optimizer") and edits.get("overlap_grad_reduce"),
-            "parameter gather requires distributed optimizer and gradient overlap",
-        )
-    if edits.get("optimizer_cpu_offload"):
-        require(
-            edits.get("use_precision_aware_optimizer"), "offload needs precision aware optimizer"
-        )
-    if edits.get("sequence_parallel"):
-        require(layout["tp"] > 1, "sequence parallel needs TP > 1")
-    if layout["ep"] > 1 and layout["tp"] > 1:
-        require(edits.get("sequence_parallel"), "combined TP and EP require sequence parallel")
-    if edits.get("tp_comm_overlap"):
-        require(edits.get("sequence_parallel"), "TP overlap needs sequence parallel")
-    if edits.get("moe_shared_expert_overlap"):
-        require(
-            edits.get("moe_token_dispatcher_type") == "alltoall",
-            "shared expert overlap requires alltoall",
-        )
 
 
 def check_layout(task, raw):
@@ -124,31 +63,7 @@ def render(task, layout, edits):
         system.setdefault("checkpoint", {})["load"] = init["checkpoint"]
     for axis, key in FIELDS.items():
         system[key] = layout[axis]
-    if task["cluster"]["backend"] == "h100_ssh":
-        check_execution(layout, edits)
-        if "patch" in edits:
-            cfg["patch_id"] = task["search"]["patches"][edits["patch"]]["patched_sha256"]
-        cfg["execution"] = edits
-        return cfg
-    for key, value in edits.items():
-        if key == "patch":
-            patch = task["search"]["patches"][value]
-            cfg.setdefault("experiment", {}).setdefault("envs", {})["TRAINING_RSI_PATCH_SHA256"] = (
-                patch["patched_sha256"]
-            )
-        elif key == "recompute":
-            require(value in ("full", "selective"), "invalid recompute mode")
-            model[key] = {"recompute_granularity": value}
-            if value == "full":
-                model[key].update(recompute_method="uniform", recompute_num_layers=1)
-        else:
-            require(
-                key in ("overlap_grad_reduce", "overlap_param_gather", "tp_comm_overlap")
-                and type(value) is bool,
-                f"invalid execution switch {key}",
-            )
-            system[key] = value
-    return cfg
+    return framework_adapter(task).render_edits(task, cfg, layout, edits)
 
 
 def make_plan(task, layout, edits=None, parent=None, opps=()):
