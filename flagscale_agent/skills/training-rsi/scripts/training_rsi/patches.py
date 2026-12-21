@@ -48,20 +48,3 @@ def from_text(module, before, after, spec):
         requires=spec.get("requires", []),
         conflicts=spec.get("conflicts", []),
     )
-
-
-def candidates(task, plan):
-    for name, patch in task["search"].get("patches", {}).items():
-        if plan["edits"].get("patch") == name:
-            continue
-        yield dict(
-            name=name,
-            type="compute",
-            level=patch["level"],
-            source=patch["module"],
-            observation=patch["observation"],
-            extra_gib=patch["extra_gib"],
-            requires=patch["requires"],
-            conflicts=patch["conflicts"],
-            edits={"patch": name},
-        )

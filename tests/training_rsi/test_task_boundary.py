@@ -7,10 +7,9 @@ from pathlib import Path
 
 import pytest
 import yaml
-from training_rsi import agent, design, hints, layouts, microbench
+from training_rsi import design, hints, layouts, microbench
 from training_rsi.adapters import replay
-from training_rsi.controller import Controller
-from training_rsi.search import AgentSearch
+from training_rsi.records import Records
 from training_rsi.state import Conflict, State
 from training_rsi.task import load_task
 from training_rsi.verify import measurement_for
@@ -20,7 +19,7 @@ BRIEFS = Path(__file__).parents[2] / "tasks/training-rsi"
 
 
 def test_skill_does_not_ship_experiments():
-    root = agent.SKILL
+    root = Path(__file__).parents[2] / "flagscale_agent/skills/training-rsi"
     assert list((root / "references").iterdir()) == [root / "references/tools.md"]
     assert not (root / "examples").is_dir() or not list((root / "examples").iterdir())
     for path in root.rglob("*"):
@@ -55,20 +54,17 @@ def test_frozen_guide_read_on_demand(tmp_path):
         state.put("refs", "start", time.time())
     guide.write_text("modified marker")
     with closing(State(run)) as state:
-        search = AgentSearch(Controller(state))
-        for role in agent.ROLES:
-            view = search.snapshot("one", {"role": role})
-            system, request = agent.messages(view)
-            assert "marker" not in system["content"] + request["content"]
-            assert set(json.loads(request["content"])["files"]) == {
-                "task/guide.md",
-                "references/tools.md",
-            }
-            doc = agent.evidence(view, state.root)["task/guide.md"]
+        records = Records(state)
+        for role in ("coordinator", "attribution", "design", "experiment"):
+            view = records.snapshot("one", {"role": role})
+            assert "marker" not in json.dumps(view)
+            assert set(view["files"]) == {"task/guide.md"}
+            doc = Path(view["files"]["task/guide.md"])
+            assert doc == state.root / "evidence/task/guide.md"
             assert doc.read_text() == "original guide marker"
         doc.write_text("changed copy")
         with pytest.raises(Conflict, match="frozen evidence"):
-            search.snapshot("two", {"role": "coordinator"})
+            records.snapshot("two", {"role": "coordinator"})
 
 
 def test_no_implicit_guide(tmp_path):
@@ -77,7 +73,7 @@ def test_no_implicit_guide(tmp_path):
     path.write_text(FIXTURE.read_text())
     with closing(State(tmp_path / "run", load_task(path))) as state:
         state.put("refs", "start", time.time())
-        view = AgentSearch(Controller(state)).snapshot("one", {"role": "coordinator"})
+        view = Records(state).snapshot("one", {"role": "coordinator"})
         assert "task/guide.md" not in view["files"]
 
 
@@ -103,8 +99,90 @@ def test_never_publish_guide_through_link(tmp_path):
     with closing(State(tmp_path / "run", load_task(with_guide(tmp_path)))) as state:
         (state.root / "evidence").symlink_to(tmp_path)
         with pytest.raises(ValueError, match="symlink"):
-            AgentSearch(Controller(state)).snapshot("one", {"role": "coordinator"})
+            Records(state).snapshot("one", {"role": "coordinator"})
     assert not (tmp_path / "task/guide.md").exists()
+
+
+def test_snapshot_lists_only_unfinished_requests_and_current_evidence(tmp_path):
+    with closing(State(tmp_path / "run", load_task(FIXTURE))) as state:
+        records = Records(state)
+        completed = dict(id="one", action="screen", reason="layout")
+        current = dict(id="two", action="profile", reason="measure")
+        for key, request in (("one", completed), ("two", current), ("retry", current)):
+            state.put("requests", key, request)
+        state.put("turns", "one", dict(completed, result={}))
+        state.put("orders", "r", dict(run_id="r"))
+        state.put("refs", "reference", "short")
+        state.put("refs", "formal_reference", "long")
+        state.put("reviews", "r", dict(run_id="r"))
+        view = records.snapshot("current", {"role": "coordinator"})
+        assert view["reference"] == "short" and view["formal_reference"] == "long"
+        assert view["pending_requests"] == [current] and view["pending"] == ["r"]
+        assert view["feedback_to_review"] == [dict(run_id="r")]
+        assert "layout_examples" not in view and view["plans"] == []
+        assert view["limits"]["margin_gib"] == state.task["search"]["margin_gib"]
+        assert set(view["files"]) == {"history/one"}
+        history = Path(view["files"]["history/one"])
+        assert json.loads(history.read_text()) == state.rows("turns")[0]
+        history.write_text("{}")
+        with pytest.raises(Conflict, match="frozen evidence"):
+            records.snapshot("retry", {})
+
+
+def test_recording_evidence_and_design_does_not_launch_experiments(tmp_path):
+    with closing(State(tmp_path / "run", load_task(FIXTURE))) as state:
+        records = Records(state)
+        task = state.task
+        plan = layouts.make_plan(task, layouts.check_layout(task, {}))
+        parent = records.freeze(plan)
+        assert parent == plan["plan_id"] and records.plan(parent) == plan
+        state.put("refs", "baseline", parent)
+        case = task["replay"]["cases"][0]
+        result = dict(plan_id=parent, valid=True, device_seconds=1)
+        screen = dict(result, run_id="s", kind="screen", mean_ms=100, peak_gib=case["peak_gib"])
+        state.put("experiments", "s", screen)
+        state.put("experiments", "p", dict(result, run_id="p", kind="profile", trace=case["trace"]))
+        job = dict(role="attribution", plan_id=parent, run_id="p")
+        view = records.snapshot("attribute", job)
+        assert view["evidence"]["redo"]["ms"] == 70
+        assert Path(view["files"]["trace/p"]).is_file()
+        assert records.baseline == records.leader == parent
+        assert records.measurements(parent) == [screen]
+        assert not state.rows("opportunities")
+        point = dict(
+            name="avoid-recompute",
+            level="model",
+            type="compute",
+            observation="measured recomputation",
+            source="redo",
+        )
+        with pytest.raises(ValueError, match="unobserved event"):
+            records.attribute(job, dict(points=[dict(point, source="outside")]))
+        request = dict(reason="inspect", global_ranks=[0], skip_steps=1, steps=1)
+        with pytest.raises(ValueError, match="outside window"):
+            records.attribute(
+                job, dict(points=[point], measurement_request=dict(request, steps=10))
+            )
+        assert not state.rows("opportunities")
+        findings = records.attribute(job, dict(points=[point], measurement_request=request))
+        assert findings["measurement_request"] == request
+        answer = dict(
+            opportunities=findings["opportunities"],
+            edits={"recompute": "selective"},
+            validation="check selected layers",
+        )
+        job = dict(role="design", plan_id=parent)
+        with pytest.raises(ValueError, match="revalidate"):
+            records.design(job, dict(answer, opportunities=["unobserved"]))
+        child = records.design(job, answer)
+        pid = child["plan_id"]
+        assert records.plan(pid)["parent_plan_id"] == parent
+        assert (state.root / "plans" / pid / "train.yaml").is_file()
+        assert state.get("predictions", pid)["memory"] == "fits"
+        assert records.design(job, answer)["plan_id"] == pid
+        assert records.leader == parent
+        assert not state.rows("orders") and not state.rows("requests")
+        assert len(state.rows("experiments")) == 2
 
 
 def test_task_controls_measurement_and_inputs(tmp_path, monkeypatch):
@@ -125,7 +203,7 @@ def test_task_controls_measurement_and_inputs(tmp_path, monkeypatch):
     path = tmp_path / "task.yaml"
     path.write_text(yaml.safe_dump(data))
     task = load_task(path)
-    assert layouts.initial_layouts(task) == []
+    assert "layouts" not in task["search"]
     assert task["update"]["global_batch_size"] == 16
     assert task["model"]["seq_length"] == 2048
     assert measurement_for(task, "smoke") == {"warmup_updates": 0, "timed_updates": 2}

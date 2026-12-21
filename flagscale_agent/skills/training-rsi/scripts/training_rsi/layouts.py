@@ -103,13 +103,6 @@ def check_layout(task, raw):
     return dict(**layout, dense_dp=dp, expert_dp=edp, num_microbatches=n)
 
 
-def initial_layouts(task):
-    """Only a synthetic replay fixture supplies a predetermined set of cases."""
-    if task["cluster"]["backend"] != "replay":
-        return []
-    return task["search"].get("layouts", [])
-
-
 def render(task, layout, edits):
     cfg = deepcopy(task.get("template", {}))
     train = cfg.setdefault("train", {})

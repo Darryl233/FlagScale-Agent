@@ -1,4 +1,4 @@
-"""Durable experiment orders. Only the controller writes to the database.
+"""Durable experiment orders. Only the main session submits measurements.
 
 Live execution runs in an independent process so a lost agent session does not
 orphan a running measurement or make resume resubmit an ambiguous order.

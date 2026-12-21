@@ -1,4 +1,4 @@
-"""Explicit synthetic fixtures for reproducible offline controller tests."""
+"""Return synthetic measurement receipts for explicit replay cases."""
 
 from __future__ import annotations
 

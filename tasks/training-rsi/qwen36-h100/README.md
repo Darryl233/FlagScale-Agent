@@ -75,34 +75,50 @@
 
 ## 预检和启动
 
-以下命令从 FlagScale-Agent 仓库根目录开始，在已安装本项目的 Python 环境执行。Mac 需要能按 IP 免交互登录宿主机，并保留主机身份校验。独立设置 `TRAINING_RSI_STORAGE_ROOT`，任务 YAML 不能扩大该授权。恢复或独立复跑时也要在同一终端保留此变量。新开终端需恢复本次 `root` 和授权变量，再进入 Skill 目录。
+以下命令从 FlagScale-Agent 仓库根目录开始，在已安装本项目的 Python 环境执行。Mac 需要能按 IP 免交互登录宿主机，并保留主机身份校验。独立设置 `TRAINING_RSI_STORAGE_ROOT`，任务 YAML 不能扩大该授权。恢复或独立复跑时也要在同一终端保留此变量。新开终端需恢复本次 `root` 和授权变量，并重新设置 `task`、`skill` 和下方函数。需在当前 Python 环境安装该分支的 FlagScale-Agent，确保可从实验目录调用 `flagscale-agent`。
 
 ```bash
 task="$PWD/tasks/training-rsi/qwen36-h100/task.yaml"
+skill="$PWD/flagscale_agent/skills/training-rsi"
 export TRAINING_RSI_STORAGE_ROOT=/public-nvme/flagscale/liyuzhuo
-cd flagscale_agent/skills/training-rsi
-root=$(mktemp -d "$HOME/training-rsi.XXXXXXXX")
+root=$(mktemp -d "$HOME/training-rsi.XXXXXXXX") || exit 1
 printf '实验目录 %s\n' "$root"
-python scripts/run.py preflight "$task" --root "$root/probe" &&
-python scripts/run.py run "$task" --root "$root/search" --agent openai
+
+run_training_rsi_agent() (
+  set -eu
+  export FLAGSCALE_AGENT_CONFIG="${FLAGSCALE_AGENT_CONFIG:-${FLAGSCALE_HOME:-$HOME/.flagscale}/agent.yaml}"
+  export FLAGSCALE_HOME="$root/.flagscale" FLAGSCALE_TASKS_DIR="$root/ledger"
+  export FLAGSCALE_SKILL_ROLE=training-rsi/coordinator
+  unset FLAGSCALE_SESSION_ROOT FLAGSCALE_SESSION_ID FLAGSCALE_TASK_ID FLAGSCALE_TASK_DEPTH
+  unset FLAGSCALE_TASK_ROLE FLAGSCALE_PARENT_TRACE FLAGSCALE_CONTRACT_PATH
+  unset FLAGSCALE_RESUME_PATH FLAGSCALE_OUTPUT_DIR FLAGSCALE_AGENT_BIN
+  mkdir -p "$root/tmp"
+  export TMPDIR="$root/tmp"
+  cd "$root"
+  flagscale-agent "加载 training-rsi Skill，执行 ${task} 指定的训练优化实验。Skill 在 ${skill}。仅使用本轮目录 ${root}，实验账本 ${root}/search，交付目录 ${root}/delivery。已有账本先查状态并按需恢复，没有账本才 init。自主选择布局、基线和下一步，使用原生 Worker，完成验证并导出结果或报告具体阻塞。"
+)
+
+python "$skill/scripts/run.py" preflight "$task" --root "$root/probe" &&
+  run_training_rsi_agent
 ```
 
-预检只读远端并在 Mac 保存探测结果，不会启动训练。正式运行会重新探测和绑定设备。使用默认服务时省略 `--agent openai`。保存 `root` 输出的绝对路径，后续命令沿用同一目录。
+预检只读远端并在 Mac 保存探测结果，不会启动训练。正式运行由原生 FlagScale-Agent 主会话接管，`init` 会重新探测和绑定设备。主会话与子任务从同一 `FLAGSCALE_AGENT_CONFIG` 加载模型服务，先核对其中的 provider、model、base_url 和凭据来源。保存 `root` 输出的绝对路径。
 
-每次实验有独立的 `FLAGSCALE_HOME`、任务账本、会话目录和临时目录，模型服务配置沿用本机设置。模型服务会收到任务快照和所选证据。远程训练仅接收任务参数和运行代码。已有的外层对话、工具权限及模型服务自身的存储不在本次实验的隔离范围内。
+每次实验有独立的 `FLAGSCALE_HOME`、任务账本、会话目录和临时目录，模型服务配置沿用本机设置。模型服务会收到任务快照和所选证据。远程训练仅接收任务参数和运行代码。原生会话具备通用文件和 shell 工具，独立目录只隔离默认记忆和任务记录。务必限制到本次授权环境。
 
 ## 设备绑定和恢复
 
 两次采样核对空闲、宿主机与容器设备 UUID、镜像和挂载，按 NVLink、RDMA 端口、路由与共享目录选择整组。预检无法证明端到端带宽。记录见 `facts/h100-probes/` 和 `facts/cluster.json`。每次下单前重查原组并取得全部 GPU 锁，生成 hostfile。Mac 分别向四台容器发起同一作业的四个 torchrun 节点，使用统一的 rendezvous 地址和运行凭据，无需容器之间再做 SSH。训练只在远端执行。
 
 ```bash
-python scripts/run.py status "$root/search"
-python scripts/run.py resume "$root/search"
+python "$skill/scripts/run.py" status "$root/search"
 ```
+
+确认旧主会话已退出后，用原来的 `root`、`task` 和 `skill` 再调用 `run_training_rsi_agent`，不要再次执行创建临时目录的命令。只需续办中断请求时，可单独执行 `python "$skill/scripts/run.py" resume "$root/search"`。它只完成已有请求，后续决策由原生主会话继续。旧版自动搜索创建的账本仍由对应旧版恢复。
 
 预检只探测一次。正式运行首次选机不足四台时会退避重查，默认最多等待 60 秒，可设置 `search.allocation_wait_s`。若仍不足，查看探测记录，资源恢复后用同一目录继续。已选组不可静默换机。必须换机时，在确认旧单已终止后启动新实验，重建数值参考和性能基线。对照时不跨组计算收益。
 
-提交前写入 `orders/`、`runs/<run_id>/submitted.json`。断线或进程消失时先查看 `last-status.json`，沿用本轮 `resume`。程序只查询原单，核对容器、节点、启动标识与退出回执。四台均能确认终态后才释放锁。已提交但缺少退出回执、节点未接单或容器已丢失时，需由维护者核实原单状态。不要删除锁、清理进程或换编号重提。预检或提交异常返回码为 2，验收阻塞为 1。
+提交前写入 `orders/`、`runs/<run_id>/submitted.json`。断线或进程消失时先查看 `last-status.json`，沿用本轮 `resume`。对已提交的单次训练只查询原单，核对容器、节点、启动标识与退出回执。四台均能确认终态后才释放锁。已提交但缺少退出回执、节点未接单或容器已丢失时，需由维护者核实原单状态。不要删除锁、清理进程或换编号重提。预检或提交异常返回码为 2，验收阻塞为 1。
 
 ## 验收与交付
 
@@ -119,13 +135,17 @@ python scripts/run.py resume "$root/search"
 
 平均步时为 `window.elapsed_ms / window.count`。MFU 百分比为同一窗口的 `tflops_per_gpu` 均值除以 989.4 再乘 100。仅同组、同入口、等工作量、相同窗口且未采样的结果可比较。正式收益至少需要两对交替复测，最小配对节省时间须超过两组各自的极差和 `measurement.min_delta_ms`。交付版本还需在独立运行目录通过复跑。
 
+主 Agent 已导出时直接查看结果。手工导出需要新目录。
+
 ```bash
-python scripts/run.py export "$root/search" --out "$root/delivery"
+if [ ! -d "$root/delivery" ]; then
+  python "$skill/scripts/run.py" export "$root/search" --out "$root/delivery"
+fi
 cat "$root/delivery/comparison/summary.md"
 ```
 
 需要再次从交付包独立启动真实训练时，确认原设备组可用并保留卡时。仅在交付包包含 `reproduce/` 时运行以下命令。独立复跑本身不产生提速结论。通用参数和结果文件见[工具说明](../../../flagscale_agent/skills/training-rsi/references/tools.md)。
 
 ```bash
-python scripts/run.py reproduce "$root/delivery/reproduce" --root "$root/recheck"
+python "$skill/scripts/run.py" reproduce "$root/delivery/reproduce" --root "$root/recheck"
 ```

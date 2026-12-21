@@ -5,8 +5,8 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from training_rsi.controller import Controller
 from training_rsi.layouts import check_layout, make_plan
+from training_rsi.operations import Tools
 from training_rsi.state import State
 from training_rsi.task import load_task
 
@@ -18,7 +18,7 @@ def experiment(tmp_path):
     task = load_task(EXAMPLE)
     with closing(State(tmp_path / "run", task)) as state:
         state.put("refs", "start", time.time())
-        controller = Controller(state, policy=object())
+        controller = Tools(state)
         layout = check_layout(task, {})
         parent = make_plan(task, layout)
         child = make_plan(task, layout, {"recompute": "selective"}, parent, ["point"])
@@ -61,7 +61,7 @@ def test_residual_links_sibling_estimates_and_paired_parent(experiment):
     review = state.get("reviews", trial["run_id"])
     assert review["residual_ms"] == 12 and review["tolerance_ms"] == 3
     assert {p["plan_id"] for p in review["related"]} == {"point", "same-event", "same-cause"}
-    assert controller.confirm(child, {parent["plan_id"]: parent}, parent, parent)
+    assert controller.series(parent, child, "candidate")["stable"]
     series = state.rows("comparisons")[0]
     check = state.get("reviews", series["series_id"])
     assert check["predicted_savings_ms"] == 20
@@ -87,6 +87,6 @@ def test_oom_revisits_capacity_without_inventing_timings(experiment):
     controller.task["replay"]["cases"][-1]["failure"] = "oom_rank_1"
     assert controller.trial(child, pred, 0) is None
     review = controller.state.rows("reviews")[0]
-    assert review["kind"] == "smoke" and review["reason"] == "capacity"
+    assert review["kind"] == "trial" and review["reason"] == "capacity"
     assert review["failure"] == "oom_rank_1"
     assert controller.state.rows("feedback") == []

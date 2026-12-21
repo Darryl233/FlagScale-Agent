@@ -6,13 +6,15 @@ from pathlib import Path
 import pytest
 from training_rsi.adapters import replay
 from training_rsi.cli import reproduce
-from training_rsi.controller import Controller
 from training_rsi.layouts import check_layout, make_plan
+from training_rsi.operations import Tools
 from training_rsi.report import export
 from training_rsi.runner import ExperimentWorker
 from training_rsi.state import State, digest, publish, read
 from training_rsi.task import load_task
 from training_rsi.verify import compare, measurement_for, validate_run
+
+from .offline import OfflineReplay
 
 EXAMPLE = Path(__file__).parent / "fixtures/replay.yaml"
 
@@ -109,7 +111,7 @@ def test_windows_match_launcher_and_validator(task):
 def test_split_windows_export_and_independent_reproduction(task, tmp_path):
     out = tmp_path / "out"
     with closing(State(tmp_path / "run", task)) as state:
-        status = Controller(state, mode="offline").drive()
+        status = OfflineReplay(state).drive()
         assert status["outcome"] == "stable_speedup"
         refs = [r for r in state.rows("experiments") if r["kind"] == "reference"]
         assert len(refs) == 1
@@ -135,7 +137,7 @@ def test_incomplete_trusted_reference_blocks_comparison(task, tmp_path, monkeypa
 
     monkeypatch.setattr(replay, "run", drop_last_update)
     with closing(State(tmp_path / "run", task)) as state:
-        status = Controller(state, mode="offline").drive()
+        status = OfflineReplay(state).drive()
         assert status["outcome"] == "blocked_reference" and not status["best"]
         assert state.get("decisions", "failed-reference")["reason"] == "incomplete_updates"
         assert not state.rows("comparisons")
@@ -143,31 +145,29 @@ def test_incomplete_trusted_reference_blocks_comparison(task, tmp_path, monkeypa
         assert not (tmp_path / "out/reproduce").exists()
 
 
-@pytest.mark.parametrize("winner_ok", [True, False])
-def test_h100_delivery_requires_fresh_winner(h100, plan, tmp_path, monkeypatch, winner_ok):
+@pytest.mark.parametrize("kind", ["retest", "reproduce"])
+def test_h100_one_operation_cannot_create_a_formal_reference(
+    h100, plan, tmp_path, monkeypatch, kind
+):
     launches = []
 
-    def paired(base, best, label, reserve):
-        assert reserve == 1
-        return dict(stable=True)
-
     def execute(version, kind, key, reference, **kw):
-        assert kind == "reproduce" and reference == "trusted100"
-        launches.append((key, version["plan_id"]))
-        return dict(run_id=key, valid=winner_ok or key == "baseline_replay", reason="oom")
+        launches.append((kind, reference))
+        return dict(run_id=key, valid=True, plan_id=version["plan_id"])
 
     with closing(State(tmp_path / "run", h100)) as state:
-        state.put("refs", "formal_reference", "trusted100")
-        ctrl = Controller(state)
-        monkeypatch.setattr(ctrl, "series", paired)
-        monkeypatch.setattr(ctrl.worker, "execute", execute)
-        status = ctrl.deliver(plan, dict(plan_id="winner"))
-        assert launches[0] == ("winner_replay", "winner")
-        if winner_ok:
-            assert status["outcome"] == "stable_speedup" and len(launches) == 1
-        else:
-            assert status["outcome"] == "baseline_only"
-            assert launches[1] == ("baseline_replay", plan["plan_id"])
+        state.put("refs", "reference", "screen-only")
+        tools = Tools(state)
+        monkeypatch.setattr(tools.worker, "execute", execute)
+        with pytest.raises(ValueError, match="missing formal reference"):
+            tools.run(plan, kind, "check")
+        assert not launches
+        assert state.get("refs", "formal_reference") is None
+        ref = tools.run(plan, "reference", "trusted")
+        assert launches == [("reference", "screen-only")]
+        state.put("refs", "formal_reference", ref["run_id"])
+        assert tools.run(plan, kind, "check")["valid"]
+        assert launches == [("reference", "screen-only"), (kind, "trusted")]
 
 
 def test_h100_timing_and_reference(h100, plan):
@@ -213,9 +213,9 @@ def test_independent_mismatch_is_blocked_before_submission(
         state.put("refs", "reference", "reference")
         state.put("references", "reference", reference)
         state.put("facts", "cluster", dict(devices=devices, inventory={"entry": trusted}))
-        controller = Controller(state)
-        monkeypatch.setattr(controller, "h100_facts", lambda: None)
-        outcome = controller.drive()["outcome"]
+        tools = Tools(state)
+        monkeypatch.setattr(tools, "h100_facts", lambda: None)
+        outcome = tools.independent()["outcome"]
         assert outcome == ("blocked_reference" if change == "short" else "blocked_reproduction")
         assert not state.rows("orders")
 

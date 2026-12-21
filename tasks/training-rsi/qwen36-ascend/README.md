@@ -11,17 +11,35 @@
 
 ## 部署与启动
 
-两端须能读写相同绝对路径，安装匹配的训练镜像与 Megatron。控制器在主节点运行，`cluster.launcher` 指向 `/root/flagscale-experiment/run_from_master.py`。启动器旁需有 `baseline/train.yaml` 及其依赖。训练模板不得指向历史检查点或其他实验的工作目录。加载前核实模板、入口和对端均属于当前授权环境。
+两端须能读写相同绝对路径，安装匹配的训练镜像与 Megatron。FlagScale-Agent 主会话在主节点运行，`cluster.launcher` 指向 `/root/flagscale-experiment/run_from_master.py`。启动器旁需有 `baseline/train.yaml` 及其依赖。训练模板不得指向历史检查点或其他实验的工作目录。加载前核实模板、入口和对端均属于当前授权环境。
 
-从主节点已安装 FlagScale-Agent 的仓库根目录运行。以下命令会提交真实训练。
+从主节点已安装 FlagScale-Agent 的仓库根目录运行。以下命令会提交真实训练。确认当前分支已安装，`FLAGSCALE_AGENT_CONFIG` 指向本次授权使用的模型服务配置。`TMPDIR` 需指向两台机器均可使用的授权工作位置。
 
 ```bash
 task="$PWD/tasks/training-rsi/qwen36-ascend/task.yaml"
-cd flagscale_agent/skills/training-rsi
-root=$(mktemp -d)
+skill="$PWD/flagscale_agent/skills/training-rsi"
+root=$(mktemp -d "${TMPDIR:-/tmp}/training-rsi.XXXXXXXX") || exit 1
+root=$(cd "$root" && pwd -P)
 printf '实验目录 %s\n' "$root"
-python scripts/run.py run "$task" --root "$root/search"
+
+run_training_rsi_agent() (
+  set -eu
+  export FLAGSCALE_AGENT_CONFIG="${FLAGSCALE_AGENT_CONFIG:-${FLAGSCALE_HOME:-$HOME/.flagscale}/agent.yaml}"
+  export FLAGSCALE_HOME="$root/.flagscale" FLAGSCALE_TASKS_DIR="$root/ledger"
+  export FLAGSCALE_SKILL_ROLE=training-rsi/coordinator
+  unset FLAGSCALE_SESSION_ROOT FLAGSCALE_SESSION_ID FLAGSCALE_TASK_ID FLAGSCALE_TASK_DEPTH
+  unset FLAGSCALE_TASK_ROLE FLAGSCALE_PARENT_TRACE FLAGSCALE_CONTRACT_PATH
+  unset FLAGSCALE_RESUME_PATH FLAGSCALE_OUTPUT_DIR FLAGSCALE_AGENT_BIN
+  mkdir -p "$root/tmp"
+  export TMPDIR="$root/tmp"
+  cd "$root"
+  flagscale-agent "加载 training-rsi Skill，执行 ${task} 指定的训练优化实验。Skill 在 ${skill}。仅使用本轮目录 ${root}，实验账本 ${root}/search，交付目录 ${root}/delivery。已有账本先查状态并按需恢复，没有账本才 init。自主选择布局、基线和下一步，使用原生 Worker，完成验证并导出结果或报告具体阻塞。"
+)
+
+run_training_rsi_agent
 ```
+
+恢复时确认旧主会话已退出，使用保存的 `root` 重新调用 `run_training_rsi_agent`。不要创建新目录。`resume` 工具只续办原请求，下一步由主 Agent 决定。
 
 ## 训练入口与观测
 

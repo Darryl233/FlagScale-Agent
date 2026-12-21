@@ -1,137 +1,195 @@
-"""Native FlagScale WorkerAgent sessions, without network or training devices."""
+"""Built-in Skill prompts on native FlagScale Agent sessions and worker contracts."""
 
 import json
-import os
+import shlex
 import sys
+import time
 from pathlib import Path
 
 import pytest
-from training_rsi import agent
 
-from flagscale_agent.react.multi_agent import dispatch
+from flagscale_agent.react import prompt_builder
+from flagscale_agent.react.history import HistoryManager
+from flagscale_agent.react.multi_agent.dispatch import dispatch_many
+from flagscale_agent.react.multi_agent.ledger import TaskLedger
+from flagscale_agent.react.multi_agent.resume import ResumeChildTool
+from flagscale_agent.react.multi_agent.reunite import PollTasksTool
+from flagscale_agent.react.multi_agent.spawn import SpawnWorkerTool
+from flagscale_agent.react.prompt_builder import SKILL_ROLE_ENV, PromptBuilder
 from flagscale_agent.react.skills import SkillManager
 
-
-def test_skill_loads_and_role_isolation():
-    manager = SkillManager([str(agent.SKILL.parent)])
-    assert '<skill name="training-rsi">' in manager.load("training-rsi")
-    systems = []
-    common = (agent.SKILL / "system_prompts/common.md").read_text().strip()
-    for role in agent.ROLES:
-        view = dict(role=role, knowledge="sample-only-untrusted-text")
-        system, task = agent.messages(view)
-        assert system["role"] == "system" and task["role"] == "user"
-        assert view["knowledge"] not in system["content"]
-        assert json.loads(task["content"]) == dict(view, files={agent.TOOL_GUIDE: agent.TOOL_GUIDE})
-        prompt = (agent.SKILL / "system_prompts" / f"{role}.md").read_text().strip()
-        assert system["content"] == common + "\n\n" + prompt
-        assert system["content"].count("[TASK_COMPLETE]") == 1
-        assert set(agent.prompt_versions(role)) == {
-            "system_prompts/common.md",
-            f"system_prompts/{role}.md",
-        }
-        assert agent.messages(dict(view, knowledge="other"))[0] == system
-        systems.append(system["content"])
-    assert len(set(systems)) == 4
-    with pytest.raises(ValueError, match="unknown"):
-        agent.messages(dict(role="../../SKILL"))
+REPO = Path(__file__).resolve().parents[2]
+SKILLS = REPO / "flagscale_agent/skills"
+PROMPTS = SKILLS / "training-rsi/system_prompts"
 
 
-@pytest.mark.parametrize("backend", ["h100_ssh", "ascend_pair", "replay"])
-def test_only_generic_tools_advertised_without_reading_a_task(tmp_path, monkeypatch, backend):
-    prompts = tmp_path / "system_prompts"
-    prompts.mkdir()
-    (prompts / "common.md").write_text("common")
-    (prompts / "coordinator.md").write_text("only coordinator")
-    monkeypatch.setattr(agent, "SKILL", tmp_path)
-    view = dict(role="coordinator", backend=backend, assignment={"goal": "search"})
-    before = agent.prompt_versions("coordinator")
-    system, task = agent.messages(view)
-    assert system["content"] == "common\n\nonly coordinator"
-    assert json.loads(task["content"]) == dict(
-        view, files={"references/tools.md": "references/tools.md"}
+def prompt(name):
+    return (PROMPTS / f"{name}.md").read_text(encoding="utf-8").strip()
+
+
+@pytest.mark.parametrize("role", ["coordinator", "attribution", "design", "experiment"])
+def test_static_prompt_adds_only_bundled_common_and_role(tmp_path, monkeypatch, role):
+    assert '<skill name="training-rsi">' in SkillManager([str(SKILLS)]).load("training-rsi")
+    # Neither a same-name skill override nor a user-supplied guide is system text.
+    external = tmp_path / "training-rsi"
+    (external / "system_prompts").mkdir(parents=True)
+    (external / "SKILL.md").write_text("untrusted manual")
+    for name in ("common", role):
+        (external / "system_prompts" / f"{name}.md").write_text("untrusted instructions")
+    skills = SkillManager([str(tmp_path)])
+    monkeypatch.setattr(PromptBuilder, "_build_dashboard", lambda *a, **kw: "runtime")
+    history = HistoryManager()
+    monkeypatch.delenv(SKILL_ROLE_ENV, raising=False)
+    PromptBuilder(skills).refresh(history, {})
+    original = history.messages[0]["content"]
+    dashboard = prompt_builder.DASHBOARD_TEMPLATE.format(dashboard_content="runtime")
+    assert original.endswith(dashboard) and prompt("common") not in original
+
+    monkeypatch.setenv(SKILL_ROLE_ENV, f"training-rsi/{role}")
+    builder = PromptBuilder(skills)
+    for _ in range(2):
+        builder.refresh(history, {"training-rsi": "untrusted manual"})
+        expected = original.removesuffix(dashboard) + "\n\n" + prompt("common")
+        assert history.messages == [
+            {"role": "system", "content": expected + "\n\n" + prompt(role) + dashboard}
+        ]
+        assert "untrusted instructions" not in history.messages[0]["content"]
+        assert "untrusted manual" not in history.messages[0]["content"]
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "training-rsi/../design",
+        "../design",
+        "training-rsi/..",
+        "/tmp/design",
+        "training-rsi\\design",
+        "training-rsi/design.md",
+        "training-rsi/common",
+        "training-rsi/missing",
+        "missing/role",
+        "training-rsi/design\n",
+        "",
+    ],
+)
+def test_invalid_main_role_rejected(spec, monkeypatch):
+    monkeypatch.setenv(SKILL_ROLE_ENV, spec)
+    with pytest.raises(ValueError, match="skill_role"):
+        PromptBuilder(SkillManager([]))
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "",
+        "example",
+        "example/system_prompts",
+        "example/system_prompts/common.md",
+        "example/system_prompts/analyst.md",
+    ],
+)
+def test_no_symlink_in_bundled_path(tmp_path, monkeypatch, link):
+    skills = tmp_path.resolve() / "skills"
+    directory = skills / "example/system_prompts"
+    directory.mkdir(parents=True)
+    (directory / "common.md").write_text("method")
+    (directory / "analyst.md").write_text("analysis")
+    monkeypatch.setattr(prompt_builder, "_BUILTIN_SKILLS", skills)
+    assert prompt_builder.load_skill_role("example/analyst") == "method\n\nanalysis"
+    path = skills / link
+    target = path.rename(tmp_path / "external")
+    path.symlink_to(target)
+    with pytest.raises(ValueError, match="skill_role"):
+        prompt_builder.load_skill_role("example/analyst")
+
+
+def spec(directory, **constraints):
+    directory.mkdir()
+    out = directory / "out.json"
+    return dict(
+        goal=f"Capture system prompt for {directory.name}",
+        constraints={"writable": [str(directory)], **constraints},
+        output_ptr=str(out),
+        acceptance=[{"kind": "check_command", "check": f"test -s {shlex.quote(str(out))}"}],
+        deadline_minutes=1,
     )
-    (tmp_path / "references").mkdir()
-    (tmp_path / agent.TOOL_GUIDE).write_text("generic help")
-    assert agent.prompt_versions("coordinator") == before
-    assert agent.messages(view) == [system, task]
 
 
-def test_dispatch(tmp_path, monkeypatch):
-    exe = tmp_path / "stub-worker"
-    exe.write_text(
+@pytest.mark.parametrize("role", ["../../design", "training-rsi/unknown", None, True, ["design"]])
+def test_bad_contract_rejected_before_spawn(tmp_path, role):
+    ledger = TaskLedger(str(tmp_path / "tasks"))
+    spawn = SpawnWorkerTool(agent_bin="unused", ledger=ledger)
+    error = spawn.execute(**spec(tmp_path / "invalid", skill_role=role))
+    assert error.startswith("ERROR: contract validation") and "skill_role" in error
+    assert not (tmp_path / "tasks").exists()
+
+
+def test_native_dispatch_and_resume_use_the_child_contract(tmp_path, monkeypatch):
+    """Use actual WorkerAgent initialization, tools and subprocesses. No model calls."""
+    executable = tmp_path / "worker"
+    executable.write_text(
         f"#!{sys.executable}\n"
-        + r"""
-import json
-from training_rsi.agent import worker_main
-from flagscale_agent.react.providers.openai_provider import OpenAIProvider
-class Stub(OpenAIProvider):
-    def __init__(self):
-        self.n=0
+        + """
+import json, os
+from pathlib import Path
+from unittest.mock import Mock
+from flagscale_agent.react.agent import WorkerAgent
+from flagscale_agent.react.config import AgentConfig
+from flagscale_agent.react.multi_agent.wiring import resolve_resume_query
 
-    def chat_stream(self, messages, tools, **kwargs):
-        self.n+=1
-        assert "read_file" in {t["function"]["name"] for t in tools}
-        assert messages[0]["role"]=="system" and "[TASK_COMPLETE]" in messages[0]["content"]
-        view=json.loads(messages[1]["content"])
-        assert view["role"] in ("coordinator","experiment")
-        if self.n==1:
-            yield dict(type="tool_start", id="call1", name="read_file")
-            yield dict(type="tool_delta",id="call1",arguments_delta='{"path":"fact"}')
-        else:
-            assert any("device-17" in str(m["content"]) for m in messages if m["role"]=="tool")
-            yield dict(type="text",content='{"action":"finish","reason":"device-17"}\n[TASK_COMPLETE]')
-        yield dict(type="done")
-worker_main(Stub())
+agent = WorkerAgent(AgentConfig(provider="openai", api_key="unused"), _provider=Mock())
+out = Path(os.environ["FLAGSCALE_OUTPUT_DIR"]) / "out.json"
+out.write_text(json.dumps({
+    "system": agent.history.messages[0]["content"],
+    "role": os.environ["FLAGSCALE_TASK_ROLE"],
+    "skill_role": os.environ.get("FLAGSCALE_SKILL_ROLE"),
+    "resume": resolve_resume_query(),
+}))
+result = agent.tool_registry.execute("report_result", summary="saved", files_written=[str(out)])
+assert not result.startswith("ERROR"), result
 """
     )
-    exe.chmod(0o755)
-    monkeypatch.setattr(agent, "WORKER", exe)
-    repo = Path(__file__).resolve().parents[2]
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(map(str, [agent.SKILL / "scripts", repo])))
-    monkeypatch.setenv("FLAGSCALE_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
-    policy = agent.AgentPolicy(tmp_path, "openai")
-    evidence = tmp_path / "evidence"
-    evidence.write_text("device-17")
-    views = [
-        dict(role=role, id=role, files={"fact": str(evidence)})
-        for role in ("coordinator", "experiment")
-    ]
-    with monkeypatch.context() as failed:
-        failed.setattr(dispatch, "start_dispatch_many", lambda *a, **kw: {"dispatch_id": "failed"})
-        failed.setattr(
-            dispatch,
-            "poll_dispatch",
-            lambda *a, **kw: {"state": "complete", "records": [{"passed": False}] * len(views)},
-        )
-        with pytest.raises(ValueError, match="result rejected"):
-            policy.batch(views)
-    decisions = policy.batch(views)
-    assert [d["reason"] for d in decisions] == ["device-17"] * 2
-    assert len({d["contract_id"] for d in decisions}) == 2
-    assert policy.batch(views) == decisions
-    # After a controller restart only the ledger may survive the dispatch thread.
-    handle = next((tmp_path / "agents").glob("*/retry-1/dispatch.json"))
-    agent.publish(handle, dict(agent.read(handle), owner=-1))
-    monkeypatch.setattr(
-        dispatch,
-        "poll_dispatch",
-        lambda *a, **kw: {"state": "running", "task_ids": [d["contract_id"] for d in decisions]},
+    executable.chmod(0o700)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    monkeypatch.delenv("FLAGSCALE_TASK_ROLE", raising=False)
+    monkeypatch.setenv(SKILL_ROLE_ENV, "training-rsi/coordinator")
+    session = str(tmp_path / "session")
+    ledger = TaskLedger(str(tmp_path / "tasks"))
+    spawn = SpawnWorkerTool(agent_bin=str(executable), ledger=ledger, session_dir=session)
+    ordinary = spec(tmp_path / "plain")
+    ordinary["_env"] = {SKILL_ROLE_ENV: "training-rsi/design"}
+    worker = spec(tmp_path / "special", role="diverger", skill_role="training-rsi/attribution")
+    # This task must be resumed after the parent rejects its first report.
+    worker["acceptance"][0]["check"] += f" && test -f {shlex.quote(str(tmp_path / 'ready'))}"
+    plain, child = dispatch_many(
+        [ordinary, worker], spawn=spawn, ledger=ledger, wait=True, poll_interval=0.05, max_wait_s=20
     )
-    assert policy.batch(views) == decisions
+    assert plain.passed and child.status == "REJECTED", (plain, child)
+    baseline = json.loads(Path(plain.output_ptr).read_text())
+    assert baseline["skill_role"] is None and prompt("common") not in baseline["system"]
 
+    def check_child(message):
+        data = json.loads(Path(child.output_ptr).read_text())
+        assert data["role"] == "diverger" and data["skill_role"] == "training-rsi/attribution"
+        assert prompt("common") + "\n\n" + prompt("attribution") in data["system"]
+        assert prompt("coordinator") not in data["system"]
+        assert data["resume"] == message
 
-def test_scoped_registry(tmp_path):
-    source = tmp_path / "source.py"
-    source.write_text("x = 1\n")
-    draft = tmp_path / "draft.py"
-    draft.write_text(source.read_text())
-    tools = agent.role_registry(
-        SkillManager([]), {"source": source, "draft": draft}, {"draft": draft}
-    )
-    assert "ERROR" in tools.execute("read_file", path="../private")
-    assert "ERROR" in tools.execute("edit_file", path="source", old_string="1", new_string="2")
-    assert "ERROR" in tools.execute("shell", command="grep x source && pwd")
-    tools.execute("edit_file", path="draft", old_string="1", new_string="2")
-    assert draft.read_text() == "x = 2\n" and source.read_text() == "x = 1\n"
+    check_child(None)
+    (tmp_path / "ready").touch()
+    monkeypatch.setenv(SKILL_ROLE_ENV, "training-rsi/experiment")
+    resume = ResumeChildTool(ledger=ledger, spawn=spawn, session_dir=session)
+    with monkeypatch.context() as missing:
+        missing.setattr(prompt_builder, "_BUILTIN_SKILLS", tmp_path / "missing")
+        refusal = resume.execute(task_id=child.task_id, message="continue")
+        assert refusal.startswith("ERROR") and "skill_role" in refusal
+        assert ledger.get(child.task_id).status == "REJECTED"
+    assert resume.execute(task_id=child.task_id, message="continue").startswith("resumed")
+    deadline = time.monotonic() + 20
+    while ledger.get(child.task_id).status == "RUNNING" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    result = PollTasksTool(ledger=ledger).execute(action="check", task_id=child.task_id)
+    assert "PASSED" in result, result
+    check_child("continue")

@@ -1,18 +1,21 @@
 import json
+import subprocess
+import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 import yaml
 from training_rsi.adapters import replay
 from training_rsi.cli import main
-from training_rsi.controller import Controller
-from training_rsi.design import compose, peaks, predict, replay as step
+from training_rsi.design import peaks, predict, replay as step
 from training_rsi.layouts import check_layout, make_plan
-from training_rsi.offline import OfflineReplay
 from training_rsi.runner import ExperimentWorker, Pending
 from training_rsi.state import Conflict, State, publish, read
 from training_rsi.task import load_task
 from training_rsi.verify import validate_run
+
+from .offline import OfflineReplay, compose, main as offline_main
 
 EXAMPLE = Path(__file__).parent / "fixtures/replay.yaml"
 
@@ -32,14 +35,18 @@ def state(tmp_path, task):
 def test_cli(tmp_path, capsys):
     folder = tmp_path / "search"
     out = tmp_path / "delivery"
-    assert main(["run", "--offline", str(EXAMPLE), "--root", str(folder)]) == 0
+    args = [str(EXAMPLE), "--root", str(folder)]
+    assert offline_main(args) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["outcome"] == "stable_speedup"
     assert summary["best"] != summary["baseline"]
     assert summary["runs"] == 20
-    for action in ("resume", "status"):
-        assert main([action, str(folder)]) == 0
-        assert json.loads(capsys.readouterr().out) == summary
+    assert offline_main(args) == 0
+    assert json.loads(capsys.readouterr().out) == summary
+    assert main(["status", str(folder)]) == 0
+    assert json.loads(capsys.readouterr().out) == dict(summary, unfinished=[])
+    assert main(["resume", str(folder)]) == 0
+    assert json.loads(capsys.readouterr().out) == summary
     assert main(["export", str(folder), "--out", str(out)]) == 0
     metrics = read(out / "comparison/metrics.json")
     assert metrics["feedback"][0]["residual_ms"] == 2
@@ -63,7 +70,35 @@ def test_cli(tmp_path, capsys):
     (out / "reproduce/reference.json").write_text("{}")
     assert main(["reproduce", str(out / "reproduce"), "--root", str(tmp_path / "tamper")]) == 2
     assert not (tmp_path / "tamper").exists()
-    assert main(["run", "--offline", str(EXAMPLE), "--root", str(folder)]) == 2
+    other = tmp_path / "other.yaml"
+    task = yaml.safe_load(EXAMPLE.read_text())
+    task["initial_state"]["seed"] += 1
+    publish(other, task)
+    assert offline_main([str(other), "--root", str(folder)]) == 2
+    assert "different replay fixture" in capsys.readouterr().err
+
+
+def test_fixture_entrypoint_is_standalone_and_replay_only(tmp_path):
+    entry = Path(__file__).with_name("offline.py").resolve()
+    root = tmp_path / "search"
+    cmd = [sys.executable, str(entry), str(EXAMPLE.resolve()), "--root", str(root)]
+    first = json.loads(subprocess.check_output(cmd, cwd=tmp_path, timeout=30))
+    assert first["outcome"] == "stable_speedup"
+    assert json.loads(subprocess.check_output(cmd, cwd=tmp_path, timeout=30)) == first
+    live = tmp_path / "live.yaml"
+    payload = yaml.safe_load(EXAMPLE.read_text())
+    for backend in ("h100_ssh", "ascend_pair"):
+        payload["cluster"]["backend"] = backend
+        publish(live, payload)
+        refused = tmp_path / backend
+        assert offline_main([str(live), "--root", str(refused)]) == 2
+        assert not refused.exists()
+
+
+def test_offline_does_not_take_over_a_manual_replay(state, capsys):
+    assert offline_main([str(EXAMPLE), "--root", str(state.root)]) == 2
+    assert "not an offline fixture" in capsys.readouterr().err
+    assert not state.rows("orders") and not state.rows("refs")
 
 
 def test_layout(task):
@@ -118,7 +153,7 @@ def test_fail_closed(task, mutate, reason):
 )
 def test_ineffective_candidate_keeps_control(state, change):
     state.task["replay"]["cases"][-1].update(change)
-    result = Controller(state, mode="offline").drive()
+    result = OfflineReplay(state).drive()
     assert result["outcome"] == "baseline_only"
     assert result["best"] == result["baseline"]
     assert result["device_hours"] == pytest.approx(2 * result["runs"] / 3600)
@@ -126,20 +161,23 @@ def test_ineffective_candidate_keeps_control(state, change):
 
 def test_budget_and_no_reference(state):
     state.task["budget"]["max_runs"] = 7
-    summary = Controller(state, mode="offline").drive()
+    summary = OfflineReplay(state).drive()
     assert summary["runs"] <= 7
     assert summary["outcome"] == "baseline_only"
 
 
 def test_no_baseline(state):
     state.task["replay"]["cases"][0]["failure"] = "oom"
-    summary = Controller(state, mode="offline").drive()
+    summary = OfflineReplay(state).drive()
     assert summary["outcome"] == "blocked_no_baseline"
     assert summary["best"] is None
 
 
-def test_recovery(state, monkeypatch):
+@pytest.mark.parametrize("interrupted_run", [2, 10, 20])
+def test_recovery(tmp_path, monkeypatch, interrupted_run):
     calls = []
+    root = tmp_path / "run"
+    args = [str(EXAMPLE), "--root", str(root)]
     underlying = replay.run
 
     def track(*args):
@@ -150,26 +188,29 @@ def test_recovery(state, monkeypatch):
     record = ExperimentWorker.record
 
     def interrupt(self, order, plan, raw):
-        if len(calls) == 10:
+        if len(calls) == interrupted_run:
             raise KeyboardInterrupt()
         return record(self, order, plan, raw)
 
     monkeypatch.setattr(ExperimentWorker, "record", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        Controller(state, mode="offline").drive()
-    assert state.status()["pending"] == [calls[-1]]
+        offline_main(args)
+    with closing(State(root)) as state:
+        assert state.status()["pending"] == [calls[-1]]
     monkeypatch.setattr(ExperimentWorker, "record", record)
-    assert Controller(state, mode="offline").drive()["outcome"] == "stable_speedup"
+    assert offline_main(args) == 0
     assert len(calls) == len(set(calls)) == 20
     key = calls[-1]
-    runner = ExperimentWorker(state)
-    order = state.get("orders", key)
-    raw = read(state.root / "runs" / key / "receipt.json")
-    plan = state.get("plans", order["plan_id"])
-    runner.record(order, plan, raw)
-    with pytest.raises(Conflict):
-        runner.record(order, plan, dict(raw, status="failed"))
-    assert state.status()["runs"] == 20
+    with closing(State(root)) as state:
+        assert state.status()["outcome"] == "stable_speedup"
+        runner = ExperimentWorker(state)
+        order = state.get("orders", key)
+        raw = read(state.root / "runs" / key / "receipt.json")
+        plan = state.get("plans", order["plan_id"])
+        runner.record(order, plan, raw)
+        with pytest.raises(Conflict):
+            runner.record(order, plan, dict(raw, status="failed"))
+        assert state.status()["runs"] == 20
 
 
 def test_single_writer_and_ambiguous_submit(state, tmp_path):
@@ -226,7 +267,7 @@ def test_frozen_task_spec(tmp_path):
 
 def test_budget_preserves_control_before_more_layouts(state):
     state.task["budget"]["max_runs"] = 4
-    status = Controller(state, mode="offline").drive()
+    status = OfflineReplay(state).drive()
     assert status["outcome"] == "baseline_only" and status["runs"] <= 4
 
 
@@ -241,7 +282,7 @@ def test_targeted_capture_keeps_its_own_provenance(state):
             reason="resolve activation lifetime on last rank",
         )
     }
-    status = Controller(state, mode="offline").drive()
+    status = OfflineReplay(state).drive()
     assert status["outcome"] == "stable_speedup"
     point = state.rows("opportunities")[0]
     detail = state.get("experiments", point["evidence_run_id"])
@@ -250,8 +291,8 @@ def test_targeted_capture_keeps_its_own_provenance(state):
 
 
 def test_rerank_related_plans_preserves_prediction(state):
-    c = OfflineReplay(Controller(state, mode="offline"))
-    state.put("feedback", "first", dict(residual_ms=7, run_id="r1"))
+    c = OfflineReplay(state)
+    state.put("feedback", "first", dict(plan_id="first", residual_ms=7, run_id="r1"))
     pred = dict(priority=4, savings_ms=4, predicted_ms=96, replay_error_ms=0)
     order = ["related", "independent"]
     queue = {k: ({"opportunities": [k]}, pred) for k in order}

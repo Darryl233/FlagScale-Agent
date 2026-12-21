@@ -12,7 +12,7 @@ import pytest
 import yaml
 from training_rsi import cli, layouts
 from training_rsi.adapters import h100_node as node, h100_pool as pool, h100_ssh as transport
-from training_rsi.controller import Controller
+from training_rsi.operations import Tools
 from training_rsi.runner import Pending
 from training_rsi.state import Conflict, State, digest, publish, read
 from training_rsi.task import load_task
@@ -110,7 +110,7 @@ def test_resume_after_remote_acceptance_never_relaunches(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(transport, "remote", remote)
     with closing(State(root, task)) as state:
-        ctl = Controller(state)
+        ctl = Tools(state)
         state.put("refs", "start", time.time())
         ctl.h100_facts()
         plan = layouts.make_plan(task, layouts.check_layout(task, {}))
@@ -122,7 +122,7 @@ def test_resume_after_remote_acceptance_never_relaunches(tmp_path, monkeypatch, 
             ctl.run(plan, "smoke", "different")
     assert sorted(i for i, _ in submitted) == list(range(size))
     with closing(State(root)) as state:
-        ctl = Controller(state)
+        ctl = Tools(state)
         ctl.h100_facts()
         with monkeypatch.context() as broken:
             broken.delenv("TRAINING_RSI_STORAGE_ROOT")
@@ -157,7 +157,7 @@ def test_failed_preparation_never_submits_or_strands_lease(tmp_path, monkeypatch
     monkeypatch.setattr(transport, "remote", remote)
     with closing(State(tmp_path / "run", task)) as state:
         state.put("refs", "start", time.time())
-        ctl = Controller(state)
+        ctl = Tools(state)
         ctl.h100_facts()
         p = layouts.make_plan(task, layouts.check_layout(task, {}))
         with pytest.raises(Pending, match="frozen input"):
@@ -357,7 +357,7 @@ def test_busy_fleet_reprobes_then_pins_without_changing_mode(tmp_path, monkeypat
     monkeypatch.setattr(transport, "discover", probe)
     monkeypatch.setattr(time, "sleep", delays.append)
     with closing(State(tmp_path / "search", task)) as state:
-        ctl = Controller(state)
+        ctl = Tools(state)
         assert ctl.h100_facts() == group
         assert delays == [5]
         assert ctl.h100_facts() == group
@@ -422,10 +422,12 @@ def test_preflight_only_and_cold_start(tmp_path, monkeypatch, fleet, capsys):
     assert cli.main(["preflight", str(SOURCE), "--root", str(tmp_path / "probe")]) == 0
     result = json.loads(capsys.readouterr().out)
     assert not result["submitted"] and result["device_count"] == task["cluster"]["world_size"]
-    assert cli.main(["run", str(SOURCE), "--root", str(tmp_path / "new"), "--offline"]) == 2
-    assert "--offline requires replay" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.main(["init", str(SOURCE), "--root", str(tmp_path / "new"), "--offline"])
+    assert "--offline" in capsys.readouterr().err
+    assert not (tmp_path / "new").exists()
     root = tmp_path / "used"
     root.mkdir()
     (root / "marker").write_text("history")
-    assert cli.main(["run", str(SOURCE), "--root", str(root)]) == 2
+    assert cli.main(["init", str(SOURCE), "--root", str(root)]) == 2
     assert "cold start" in capsys.readouterr().err

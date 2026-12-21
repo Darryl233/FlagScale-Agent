@@ -10,6 +10,8 @@ from training_rsi.microbench import probe
 from training_rsi.patches import freeze
 from training_rsi.state import publish
 
+from .offline import main as offline_main
+
 
 def test_overlay_module_and_bundle(tmp_path, monkeypatch):
     module = "rsi_test_module"
@@ -40,10 +42,7 @@ def test_overlay_module_and_bundle(tmp_path, monkeypatch):
     task["replay"]["cases"][-1]["edits"] = {"patch": "fusion"}
     task["search"]["patches"] = {"fusion": spec}
     publish(tmp_path / "case.yaml", task)
-    assert (
-        main(["run", "--offline", str(tmp_path / "case.yaml"), "--root", str(tmp_path / "run")])
-        == 0
-    )
+    assert offline_main([str(tmp_path / "case.yaml"), "--root", str(tmp_path / "run")]) == 0
     assert main(["export", str(tmp_path / "run"), "--out", str(tmp_path / "out")]) == 0
     assert "+    return 2 * x" in (tmp_path / "out/reproduce/changes.patch").read_text()
     target.write_text(original + "# change")

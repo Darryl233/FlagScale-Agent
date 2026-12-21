@@ -49,7 +49,7 @@ app = typer.Typer(
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
-    provider: str = typer.Option("anthropic", "--provider", "-p", help="LLM provider (anthropic, openai)"),
+    provider: Optional[str] = typer.Option(None, "--provider", "-p", help="LLM provider (anthropic, openai)"),
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Model name (default: provider's default)"),
     base_url: Optional[str] = typer.Option(None, "--base-url", "-b", help="API base URL (for proxies/gateways)"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="Agent config YAML path"),
@@ -97,16 +97,28 @@ def main(
 
     from flagscale_agent.react.config import AgentConfig
     from flagscale_agent.react.agent import WorkerAgent
+    # Native children receive a contract, not the parent's CLI flags. In a
+    # skill-role session, preserve the configured endpoint unless overridden.
+    skill_role = os.environ.get("FLAGSCALE_SKILL_ROLE")
+    if not skill_role and provider is None:
+        provider = "anthropic"
     if config:
         cfg = AgentConfig.from_yaml(str(config))
         # Always apply CLI overrides
-        cfg.provider = provider
+        if provider is not None:
+            cfg.provider = provider
         if model:
             cfg.model = model
         if base_url:
             cfg.base_url = base_url
     else:
         cfg = AgentConfig.auto_load(provider=provider, model=model, base_url=base_url)
+    if skill_role:
+        # An old YAML session_dir would override the native nested session root.
+        cfg.session_dir = None
+        cfg.skill_dirs = [str(Path(__file__).resolve().parent / "skills")]
+        cfg.shell_env = {}
+        cfg._config_path = None
     if thinking_budget:
         cfg.thinking_budget = thinking_budget
     if max_output_tokens != 8192:

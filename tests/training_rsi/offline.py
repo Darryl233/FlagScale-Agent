@@ -1,38 +1,137 @@
-"""Deterministic regression fixture. Never used to select actions on hardware."""
+"""Deterministic CPU fixtures for TrainingRSI. Never dispatch to a live backend."""
 
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import sys
+from contextlib import closing
+from itertools import combinations
+from pathlib import Path
 from statistics import mean
 
-from . import design, layouts, patches
-from .runner import BudgetExhausted
-from .state import digest
+import yaml
+
+if __name__ == "__main__":
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[2] / "flagscale_agent/skills/training-rsi/scripts")
+    )
+
+from training_rsi import design, layouts
+from training_rsi.operations import Tools
+from training_rsi.runner import BudgetExhausted
+from training_rsi.state import State, digest, encode
+from training_rsi.task import load_task, load_yaml, require
+
+
+def patch_candidates(task, plan):
+    for name, patch in task["search"].get("patches", {}).items():
+        if plan["edits"].get("patch") == name:
+            continue
+        yield dict(
+            name=name,
+            type="compute",
+            level=patch["level"],
+            source=patch["module"],
+            observation=patch["observation"],
+            extra_gib=patch["extra_gib"],
+            requires=patch["requires"],
+            conflicts=patch["conflicts"],
+            edits={"patch": name},
+        )
+
+
+def compose(items, width=2):
+    for size in range(1, min(width, len(items)) + 1):
+        for group in combinations(items, size):
+            names = {o["name"] for o in group}
+            if any(
+                not set(o.get("requires", [])) <= names
+                or names.intersection(o.get("conflicts", []))
+                for o in group
+            ):
+                continue
+            edits = {}
+            for o in group:
+                if any(k in edits and edits[k] != v for k, v in o["edits"].items()):
+                    break
+                edits.update(o["edits"])
+            else:
+                if edits:
+                    yield group, edits
 
 
 class OfflineReplay:
-    def __init__(self, executor):
-        self.executor = executor
-        self.state = executor.state
-        self.task = executor.task
-        self.search = executor.search
+    def __init__(self, state):
+        self.state = state
+        self.task = state.task
+        require(self.task["cluster"]["backend"] == "replay", "offline fixtures require replay")
+        self.executor = Tools(state)
+        self.search = self.task["search"]
+        self.pair_cost = 2 * self.task["measurement"]["pairs"]
         self.seen = set()
 
     def drive(self):
-        starts = self.screen()
-        if not starts:
-            return self.executor.finish(None, "blocked_no_baseline")
-        base = starts[0][0]
-        self.state.put("refs", "baseline", base["plan_id"])
-        return self.executor.deliver(base, self.optimize(starts))
+        with self.state.writer():
+            if self.state.get("refs", "outcome"):
+                return self.state.status()
+            self.executor.initialize()
+            self.seen.clear()
+            starts = self.screen()
+            if not starts:
+                return self.executor.finish(None, "blocked_no_baseline", "no valid replay layout")
+            base = starts[0][0]
+            self.state.put("refs", "baseline", base["plan_id"])
+            try:
+                if "screen" in self.task["measurement"]:
+                    # Run the trusted entry again, even if a faster layout won.
+                    rid = self.state.get("refs", "reference")
+                    initial = self.state.get("experiments", rid)["plan_id"]
+                    ref = self.executor.run(
+                        self.executor.plan(initial), "reference", "formal-reference", reserve=1
+                    )
+                    if not ref["valid"]:
+                        self.executor.note(
+                            "failed-reference",
+                            "invalid_reference",
+                            run_id=ref["run_id"],
+                            reason=ref["reason"],
+                        )
+                        return self.executor.finish(None, "blocked_reference", ref["reason"])
+                    self.state.put("refs", "formal_reference", ref["run_id"])
+                best = self.optimize(starts)
+                if best != base:
+                    proof = self.executor.series(base, best, "delivery")
+                    if proof and proof["stable"]:
+                        return self.executor.finish(
+                            best, "stable_speedup", "paired replay confirmed"
+                        )
+                result = self.executor.run(base, "reproduce", "baseline_replay")
+                if result["valid"]:
+                    return self.executor.finish(base, "baseline_only", "verified replay control")
+                return self.executor.finish(None, "blocked_reproduction", result["reason"])
+            except BudgetExhausted as exc:
+                return self.executor.finish(None, "blocked_budget", str(exc))
 
     def validate(self, child, pred, parent, base, best):
         controls = {p["plan_id"]: p for p in (parent, base, best)}
-        trial = self.executor.trial(child, pred, self.executor.pair_cost * (len(controls) + 1))
-        if trial and self.executor.confirm(child, controls, base, best):
-            return trial
-        return None
+        reserve = self.pair_cost * (len(controls) + 1)
+        smoke = self.executor.run(child, "smoke", "trial-smoke", reserve=reserve + 1)
+        if not smoke["valid"]:
+            self.executor.record_failure(child, pred, smoke)
+            return None
+        trial = self.executor.trial(child, pred, reserve=reserve)
+        if not trial:
+            return None
+        for control in controls.values():
+            proof = self.executor.series(control, child, "candidate", reserve=self.pair_cost)
+            if not proof or not proof["stable"]:
+                return None
+        return trial
 
     def screen(self):
         plans = {}
-        for i, raw in enumerate(layouts.initial_layouts(self.task)):
+        for i, raw in enumerate(self.search.get("layouts", [])):
             try:
                 layout = layouts.check_layout(self.task, raw)
             except ValueError as error:
@@ -44,9 +143,11 @@ class OfflineReplay:
         if not plans:
             return []
         first = next(iter(plans))
-        order = list(plans)[1:]
         good = []
-        for pid in [first, *order][: self.search["max_layouts"]]:
+        for pid in list(plans)[: self.search["max_layouts"]]:
+            if pid != first and not self.state.get("refs", "reference"):
+                # The second layout cannot become its own correctness oracle.
+                break
             plan = plans[pid]
             self.executor.freeze(plan)
             self.seen.add(plan["config_id"])
@@ -54,15 +155,13 @@ class OfflineReplay:
                 smoke = self.executor.run(plan, "smoke", "screen-smoke", reserve=2)
                 if not smoke["valid"]:
                     continue
-                if self.executor.reference is None and pid != first:
-                    # A second layout must not become its own correctness oracle.
-                    break
-                result = self.executor.run(plan, "screen", "initial", reserve=1)
+                kind = "screen_reference" if pid == first else "screen"
+                result = self.executor.run(plan, kind, "initial", reserve=1)
             except BudgetExhausted:
                 break
             if result["valid"]:
-                if not self.executor.reference:
-                    self.executor.reference = self.state.put("refs", "reference", result["run_id"])
+                if pid == first:
+                    self.state.put("refs", "reference", result["run_id"])
                 good.append((plan, result))
         good.sort(key=lambda x: x[1]["mean_ms"])
         if len(good) > 1:
@@ -118,7 +217,7 @@ class OfflineReplay:
                 trace,
                 opportunities=[
                     *trace.get("opportunities", []),
-                    *patches.candidates(self.task, plan),
+                    *patch_candidates(self.task, plan),
                 ],
             )
             items = design.attribute(plan, dict(profile, trace=trace))
@@ -136,7 +235,7 @@ class OfflineReplay:
                 request=profile["trace"].get("request"),
             )
         proposals = []
-        for group, edits in design.compose(items):
+        for group, edits in compose(items):
             ids = [o["opportunity_id"] for o in group]
             try:
                 child = layouts.make_plan(self.task, plan["layout"], edits, plan, ids)
@@ -151,6 +250,9 @@ class OfflineReplay:
                 pred = design.predict(self.task, measured, profile["trace"], group)
             except (KeyError, TypeError, ValueError) as e:
                 pred = dict(memory="unknown", request=str(e))
+            pred["priority"] = (
+                pred.get("savings_ms", 0) - pred.get("replay_error_ms", 0)
+            ) / self.search["estimate_s"]
             key = child["plan_id"]
             self.state.put(
                 "predictions",
@@ -179,7 +281,14 @@ class OfflineReplay:
 
     def update_queue(self, order, queue, completed):
         """Widen the error band of related proposals, without attributing residuals to a kernel."""
-        feedback = self.state.get("feedback", completed["plan_id"])
+        feedback = next(
+            (
+                row
+                for row in reversed(self.state.rows("feedback"))
+                if row["plan_id"] == completed["plan_id"]
+            ),
+            None,
+        )
         if not feedback or feedback["residual_ms"] is None:
             return
         changed = False
@@ -227,24 +336,20 @@ class OfflineReplay:
             if not starts or candidates >= self.search["max_candidates"]:
                 break
             branches = {p["plan_id"]: (p, m) for p, m in starts}
-            order = list(branches)
             queue = {}
-            for pid in order:
+            for pid in branches:
                 try:
                     # Once a runnable candidate exists, don't spend its validation
                     # reserve on another branch's profile.
                     reserve = (
-                        2 * self.executor.pair_cost + 2
-                        if queue
-                        else (self.executor.pair_cost if best != base else 1)
+                        2 * self.pair_cost + 2 if queue else (self.pair_cost if best != base else 1)
                     )
                     for p, pred in self.proposals(*branches[pid], reserve=reserve):
                         queue[p["plan_id"]] = (p, pred)
                 except BudgetExhausted:
                     break
-            ranked = sorted(queue, key=lambda pid: -queue[pid][1]["priority"])
             starts = []
-            order = ranked
+            order = sorted(queue, key=lambda pid: -queue[pid][1]["priority"])
             while order and candidates < self.search["max_candidates"]:
                 pid = order.pop(0)
                 child, pred = queue[pid]
@@ -268,3 +373,43 @@ class OfflineReplay:
                     if target and trial["mean_ms"] <= target:
                         return best
         return best
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Start or resume a replay-only test fixture")
+    parser.add_argument("task", type=Path)
+    parser.add_argument("--root", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        # Reject a live task before resolving any launcher or container-specific files.
+        backend = load_yaml(args.task)["cluster"].get("backend")
+        require(backend in (None, "replay"), "offline fixtures require replay")
+        task = load_task(args.task)
+        require(task["cluster"]["backend"] == "replay", "offline fixtures require replay")
+        resume = (args.root / "state.sqlite").exists()
+        with closing(State(args.root, None if resume else task)) as state:
+            require(digest(state.task) == digest(task), "different replay fixture at this root")
+            if resume:
+                require(
+                    state.get("refs", "offline_fixture") == digest(task), "not an offline fixture"
+                )
+            else:
+                state.put("refs", "offline_fixture", digest(task))
+            result = OfflineReplay(state).drive()
+    except (
+        KeyError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        sqlite3.Error,
+        yaml.YAMLError,
+    ) as exc:
+        print(f"offline replay: {exc}", file=sys.stderr)
+        return 2
+    print(encode(result))
+    return int(result["outcome"].startswith("blocked"))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

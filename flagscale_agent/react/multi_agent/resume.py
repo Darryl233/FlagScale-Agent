@@ -275,6 +275,11 @@ class ResumeChildTool(Tool):
 
         rec = self._ledger.get(task_id)
         contract = rec.contract
+        # Validate the original role before reopening a failed child.
+        try:
+            env = self._spawn._build_env(contract)
+        except ValueError as e:
+            return f"ERROR: contract validation failed: {e}"
 
         # Reopen the child (REJECTED/FAILED -> RUNNING) BEFORE the fork so the
         # marker is durable even if the process dies.
@@ -314,7 +319,6 @@ class ResumeChildTool(Tool):
         # argv stays the normal spawn form (OPTIONS before the positional
         # contract path, per typer); the child detects RESUME via the env var,
         # not a new CLI flag — no cli.py change needed.
-        env = self._spawn._build_env(contract)
         env[RESUME_PATH_ENV] = str(resume_path)
         dm = float(deadline_minutes or 0) or tgt.max_minutes or 10.0
         contract_path = self._ledger.task_dir(task_id) / "contract.prompt"

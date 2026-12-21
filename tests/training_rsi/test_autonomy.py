@@ -1,11 +1,12 @@
-"""Exercise decisions, not a fixed order of workflow callbacks."""
+"""One explicit native-agent request per operation, without a controller or model."""
 
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from training_rsi.adapters import replay
-from training_rsi.cli import main
-from training_rsi.controller import Controller
+from training_rsi.cli import reproduce
+from training_rsi.operations import Tools
 from training_rsi.report import export
 from training_rsi.runner import ExperimentWorker
 from training_rsi.state import Conflict, State
@@ -13,52 +14,46 @@ from training_rsi.task import load_task
 
 
 @pytest.fixture
-def store(tmp_path):
-    state = State(tmp_path / "search", load_task(Path(__file__).parent / "fixtures/replay.yaml"))
-    yield state
-    state.close()
+def tools(tmp_path):
+    task = load_task(Path(__file__).parent / "fixtures/replay.yaml")
+    with closing(State(tmp_path / "search", task)) as state:
+        api = Tools(state)
+        api.initialize()
+        yield api
 
 
-class Decisions:
-    def __init__(self, *steps):
-        self.steps = iter(steps)
-        self.seen = []
-
-    def batch(self, views):
-        self.seen.append(views)
-        return [dict(reason="test decision", **next(self.steps)(v)) for v in views]
+def call(api, action, **kwargs):
+    return api.apply(
+        dict(id=str(len(api.state.rows("requests"))), action=action, reason="observed", **kwargs)
+    )
 
 
-def screen(v):
-    return dict(action="screen", layouts=[{"tp": 2}])
+def layout(api, tp=1, mbs=1):
+    axes = dict(tp=tp, pp=1, cp=1, ep=1, etp=1, mbs=mbs)
+    return call(api, "layout", layout=axes)["plan_id"]
 
 
-def baseline(v):
-    return dict(action="baseline")
+def measure(api, pid, kind, **kw):
+    return call(api, "measure", plan_id=pid, kind=kind, **kw)
 
 
-def finish(v):
-    return dict(action="finish")
+def start(api):
+    pid = layout(api)
+    assert measure(api, pid, "screen_reference")["valid"]
+    assert measure(api, pid, "screen")["valid"]
+    call(api, "baseline", plan_id=pid)
+    return pid
 
 
-def dispatch(role, *, child=False, observed=False):
-    def ask(v):
-        plan = v["plans"][-1]["plan_id"] if child else v["baseline"]
-        job = dict(role=role, plan_id=plan, goal="investigate")
-        if observed:
-            job["run_id"] = next(r["run_id"] for r in reversed(v["runs"]) if r["plan_id"] == plan)
-        return dict(action="dispatch", jobs=[job])
-
-    return ask
-
-
-def profile(v):
-    return dict(operation="profile")
-
-
-def points(v):
-    assert v["evidence"]["redo"]["ms"] == 70
-    return dict(
+def propose(api, base, **edits):
+    run = measure(api, base, "profile")
+    view = api.snapshot("look", dict(role="attribution", plan_id=base, run_id=run["run_id"]))
+    assert view["evidence"]["redo"]["ms"] == 70
+    ids = call(
+        api,
+        "attribute",
+        plan_id=base,
+        run_id=run["run_id"],
         points=[
             dict(
                 name="new-idea",
@@ -67,293 +62,203 @@ def points(v):
                 type="compute",
                 level="model",
             )
-        ]
+        ],
+    )["opportunities"]
+    result = call(
+        api,
+        "design",
+        plan_id=base,
+        opportunities=ids,
+        validation="check loaded implementation",
+        **(edits or {"edits": {"recompute": "selective"}}),
     )
+    assert "priority" not in result["prediction"]
+    return result["plan_id"]
 
 
-def design(v):
-    return dict(
-        opportunities=[v["opportunities"][0]["opportunity_id"]],
-        edits={"recompute": "selective"},
-        validation="check effective recompute",
-    )
+def pair(api, base, candidate, purpose):
+    return call(api, "compare", control=base, candidate=candidate, purpose=purpose)["series_id"]
 
 
-def trial(v):
-    return dict(operation="trial")
+def test_no_implicit_reference_baseline_or_finish(tools):
+    a, b = layout(tools), layout(tools, tp=2)
+    assert not tools.state.rows("orders")
+    with pytest.raises(ValueError, match="missing short"):
+        measure(tools, b, "screen")
+    measure(tools, a, "screen_reference")
+    for pid in (a, b):
+        assert measure(tools, pid, "screen")["valid"]
+    assert tools.baseline is None
+    with pytest.raises(KeyError):
+        call(tools, "baseline")
+    # Select the slower of two valid candidates, despite a tie threshold.
+    tools.measurement["min_delta_ms"] = 100
+    assert call(tools, "baseline", plan_id=b)["baseline"] == b
+    with pytest.raises(ValueError, match="frozen"):
+        call(tools, "baseline", plan_id=a)
+    assert len(tools.state.rows("orders")) == 3
+    assert not tools.resume()["outcome"]
+    with pytest.raises(ValueError, match="reproduction"):
+        call(tools, "finish", outcome="baseline_only", plan_id=b, run_id="missing")
+    assert len(tools.state.rows("orders")) == 3
+    replayed = measure(tools, b, "reproduce")
+    result = call(tools, "finish", outcome="baseline_only", plan_id=b, run_id=replayed["run_id"])
+    assert result["runs"] == 4 and result["best"] == b
+    assert not tools.state.rows("comparisons")
 
 
-def retest(v):
-    assert v["feedback"][0]["residual_ms"] == 2
-    return dict(operation="retest")
+def test_no_hidden_actions_when_budget_runs_out(tools):
+    base = start(tools)
+    tools.task["budget"]["max_runs"] = 2
+    with pytest.raises(RuntimeError, match="budget"):
+        measure(tools, base, "profile")
+    assert not tools.resume()["outcome"]
+    assert call(tools, "finish", outcome="blocked_budget")["best"] is None
+    assert not tools.state.status()["pending"]
 
 
-def test_coordinator_can_stop_without_profiling(store):
-    policy = Decisions(screen, finish)
-    status = Controller(store, policy=policy).drive()
-    assert status["outcome"] == "baseline_only"
-    assert status["runs"] == 5
-    assert not any(r["kind"] == "profile" for r in store.rows("experiments"))
-
-
-def test_coordinator_proposes_unlisted_layout_and_repairs_bad_order(store):
-    def propose(v):
-        assert all(l["mbs"] == 1 for l in v["layout_examples"])
-        return dict(action="screen", layouts=[{"mbs": 2}])
-
-    def broken(v):
-        return dict(action="dispatch", jobs=[dict(role="experiment", plan_id=[], goal="verify")])
-
-    def repair(v):
-        assert "plan_id" in v["recent"][-1]["result"]["rejected"]
-        assert v["plans"][-1]["layout"]["mbs"] == 2
-        assert "config/" + v["plans"][-1]["plan_id"] in v["files"]
-        return dispatch("experiment", child=True)(v)
-
-    policy = Decisions(propose, baseline, broken, repair, profile, finish)
-    Controller(store, policy=policy).drive()
-    sampled = next(r for r in store.rows("experiments") if r["kind"] == "profile")
-    assert store.get("plans", sampled["plan_id"])["layout"]["mbs"] == 2
-
-
-def test_changed_receipt_blocks_further_decisions(store):
-    def changed(v):
-        rid = v["runs"][0]["run_id"]
-        (store.root / "runs" / rid / "receipt.json").write_text("{}")
-        return dict(action="screen", layouts=[{"tp": 1}])
-
+def test_retry_requires_same_request_and_never_replaces_a_receipt(tools):
+    request = dict(id="first", action="measure", kind="smoke", plan_id=layout(tools), reason="test")
+    row = tools.apply(request)
+    assert tools.apply(request) == row and tools.state.status()["runs"] == 1
+    with pytest.raises(Conflict):
+        tools.apply(dict(request, reason="different"))
+    (tools.state.root / "runs" / row["run_id"] / "receipt.json").write_text("{}")
     with pytest.raises(Conflict, match="receipt changed"):
-        Controller(store, policy=Decisions(screen, changed)).drive()
-    assert not store.status()["outcome"]
+        tools.apply(request)
+    with pytest.raises(Conflict, match="receipt changed"):
+        call(tools, "finish", outcome="blocked_evidence")
 
 
-def test_coordinator_reorders_trial_after_failed_measurement(store, monkeypatch):
-    original = replay.run
+def test_unlisted_branch_and_targeted_followup(tools):
+    base = start(tools)
+    other = layout(tools, mbs=2)
+    assert measure(tools, other, "screen")["valid"]
+    assert tools.baseline == base
+    case = tools.task["replay"]["cases"][0]
+    case["follow_up"] = case["trace"]
+    first = measure(tools, other, "profile")
+    capture = dict(global_ranks=[1], skip_steps=2, steps=1)
+    result = call(
+        tools,
+        "attribute",
+        plan_id=other,
+        run_id=first["run_id"],
+        points=[],
+        measurement_request=dict(capture, reason="check late join"),
+    )
+    assert result["measurement_request"]["global_ranks"] == [1]
+    assert len([r for r in tools.state.rows("experiments") if r["kind"] == "profile"]) == 1
+    measure(tools, other, "profile", follow_up_of=first["run_id"], capture=capture)
+    last = tools.state.rows("experiments")[-1]
+    assert last["follow_up_of"] == first["run_id"] and last["capture"] == capture
+    with pytest.raises(ValueError, match="unobserved event"):
+        call(
+            tools,
+            "attribute",
+            plan_id=other,
+            run_id=last["run_id"],
+            points=[dict(name="x", source="fake")],
+        )
+    assert not tools.state.rows("opportunities")
+
+
+def test_failed_trial_requires_explicit_retry(tools, monkeypatch):
+    pid = propose(tools, start(tools))
+    run = replay.run
     attempts = []
 
-    def fail_once(task, plan, order, work):
-        receipt = original(task, plan, order, work)
-        if order["kind"] == "trial":
-            attempts.append(order["run_id"])
-            if len(attempts) == 1:
-                receipt["window"]["drained"] = False
-        return receipt
+    def once(task, plan, order, work):
+        raw = run(task, plan, order, work)
+        attempts.append(order["run_id"])
+        if len(attempts) == 1:
+            raw["window"]["drained"] = False
+        return raw
 
-    monkeypatch.setattr(replay, "run", fail_once)
-
-    def retry(v):
-        assert v["runs"][-1]["reason"] == "window_mismatch"
-        return dispatch("experiment", child=True)(v)
-
-    policy = Decisions(
-        screen,
-        baseline,
-        dispatch("experiment"),
-        profile,
-        dispatch("attribution", observed=True),
-        points,
-        dispatch("design"),
-        design,
-        dispatch("experiment", child=True),
-        trial,
-        retry,
-        trial,
-        dispatch("experiment", child=True),
-        retest,
-        finish,
-    )
-    status = Controller(store, policy=policy).drive()
-    assert len(set(attempts)) == 2
-    assert status["outcome"] == "stable_speedup" and status["failed"] == 1
+    monkeypatch.setattr(replay, "run", once)
+    first = measure(tools, pid, "trial")
+    assert not first["valid"] and first["reason"] == "window_mismatch"
+    assert len(attempts) == 1 and not tools.resume()["outcome"]
+    assert measure(tools, pid, "trial")["valid"]
+    assert len(set(attempts)) == 2 and tools.state.rows("feedback")[0]["residual_ms"] == 2
 
 
-def test_autonomous_actions_and_recovery(store, monkeypatch):
-    steps = (
-        screen,
-        baseline,
-        dispatch("experiment"),
-        profile,
-        dispatch("attribution", observed=True),
-        points,
-        dispatch("design"),
-        design,
-        dispatch("experiment", child=True),
-        trial,
-        dispatch("experiment", child=True),
-        retest,
-        finish,
-    )
-    policy = Decisions(*steps)
-    launched = []
+def test_resume_interrupted_pair_never_promotes_or_launches_another_series(tools, monkeypatch):
+    base = start(tools)
+    candidate = propose(tools, base)
+    measure(tools, candidate, "trial")
+    submitted = []
     run = replay.run
 
     def track(task, plan, order, work):
-        launched.append(order["run_id"])
+        submitted.append(order["run_id"])
         return run(task, plan, order, work)
 
+    def crash(*args):
+        raise KeyboardInterrupt
+
     monkeypatch.setattr(replay, "run", track)
-    orig = ExperimentWorker.record
-
-    def crash(self, order, plan, raw):
-        if order["kind"] == "retest":
-            raise KeyboardInterrupt
-        return orig(self, order, plan, raw)
-
-    monkeypatch.setattr(ExperimentWorker, "record", crash)
-    with pytest.raises(KeyboardInterrupt):
-        Controller(store, policy=policy).drive()
-    assert store.status()["pending"]
-    monkeypatch.setattr(ExperimentWorker, "record", orig)
-    result = Controller(store, policy=policy).drive()
-    assert result["outcome"] == "stable_speedup"
-    assert len(set(launched)) == len(launched) == 19
-    assert store.rows("opportunities")[0]["name"] == "new-idea"
-    assert len(policy.seen) == len(steps)
-    assert policy.seen[-1][0]["best"] == result["best"]
+    with monkeypatch.context() as fault:
+        fault.setattr(ExperimentWorker, "record", crash)
+        with pytest.raises(KeyboardInterrupt):
+            pair(tools, base, candidate, "candidate")
+    assert tools.state.status()["pending"]
+    with pytest.raises(ValueError, match="unfinished"):
+        call(tools, "finish", outcome="blocked_budget")
+    with closing(State(tools.state.root)) as state:
+        proof = Tools(state).resume()
+        assert proof["stable"] and proof["candidate"] == candidate
+        assert not state.status()["pending"] and not Tools(state).unfinished()
+    assert tools.leader == base and not tools.state.rows("promotions")
+    assert len(set(submitted)) == len(submitted) == 6
+    assert tools.resume()["runs"] == 10
+    assert len(tools.state.rows("comparisons")) == 1
 
 
-def test_switch_branches_and_directed_remeasurement(store):
-    def both(v):
-        return dict(
-            action="dispatch",
-            jobs=[
-                dict(role="experiment", plan_id=p["plan_id"], goal="look for stalls")
-                for p in v["plans"]
-            ],
-        )
-
-    capture = dict(global_ranks=[1], skip_steps=2, steps=1)
-    case = store.task["replay"]["cases"][0]
-    case["follow_up"] = case["trace"]
-
-    def proposal(v):
-        return dict(points=[], measurement_request=dict(capture, reason="check late join"))
-
-    def investigate(v):
-        return dict(
-            action="dispatch",
-            jobs=[
-                dict(
-                    role="attribution",
-                    plan_id=v["baseline"],
-                    run_id=v["runs"][-2]["run_id"],
-                    goal="determine cause",
-                )
-            ],
-        )
-
-    def followup(v):
-        report = v["recent"][-1]["result"][0]
-        assert report["result"]["measurement_request"]["global_ranks"] == [1]
-        return dict(
-            action="dispatch", jobs=[dict(report["job"], role="experiment", operation="profile")]
-        )
-
-    def offline_reader(query):
-        raise TimeoutError
-
-    policy = Decisions(
-        screen,
-        baseline,
-        both,
-        profile,
-        profile,
-        investigate,
-        proposal,
-        followup,
-        lambda v: dict(operation="profile", capture=capture),
-        finish,
-    )
-    status = Controller(store, policy=policy, reader=offline_reader).drive()
-    assert status["outcome"] == "baseline_only"
-    assert len(policy.seen[3]) == 2
-    assert policy.seen[0][0]["knowledge"]["status"] == "TimeoutError"
-    profiles = [r for r in store.rows("experiments") if r["kind"] == "profile"]
-    assert profiles[-1]["capture"] == capture
-    assert profiles[-1]["follow_up_of"] == profiles[0]["run_id"]
-
-
-def test_rejections_return_to_coordinator(store):
-    policy = Decisions(
-        screen,
-        baseline,
-        dispatch("experiment", child=True),
-        retest_unverified,
-        dispatch("attribution", observed=True),
-        lambda v: dict(points=[dict(source="fake")]),
-        finish,
-    )
-    status = Controller(store, policy=policy).drive()
-    errors = [r["result"]["rejected"] for r in store.rows("job_results")]
-    assert "candidate required" in errors[0] and "unobserved event" in errors[1]
-    assert status["outcome"] == "baseline_only"
-    assert not store.rows("opportunities")
-
-
-def retest_unverified(v):
-    return dict(operation="retest")
-
-
-def test_agent_patch_persisted_and_reproducible(store, tmp_path):
-    def suggest(v):
-        return dict(
-            module="example.layer",
-            replacement="def f(x): return x * 2\n",
-            opportunities=[v["opportunities"][0]["opportunity_id"]],
-            validation="match hash",
-        )
-
-    store.task["search"]["editable_modules"] = {
+def test_delivery_is_explicit_and_requires_fresh_evidence(tools, tmp_path):
+    tools.search["editable_modules"] = {
         "example.layer": dict(text="def f(x): return x+x\n", extra_gib=[0, 0])
     }
-
-    def use_patch(v):
-        name = v["plans"][-1]["edits"]["patch"]
-        store.task["replay"]["cases"][-1]["edits"] = {"patch": name}
-        return dict(operation="trial")
-
-    policy = Decisions(
-        screen,
-        baseline,
-        dispatch("experiment"),
-        profile,
-        dispatch("attribution", observed=True),
-        points,
-        dispatch("design"),
-        suggest,
-        dispatch("experiment", child=True),
-        use_patch,
-        dispatch("experiment", child=True),
-        retest_unverified,
-        finish,
-    )
-    result = Controller(store, policy=policy).drive()
-    assert result["outcome"] == "stable_speedup"
-    export(store, tmp_path / "delivery")
-    assert "+def f(x): return x * 2" in (tmp_path / "delivery/reproduce/changes.patch").read_text()
-    assert (
-        main(
-            [
-                "reproduce",
-                str(tmp_path / "delivery/reproduce"),
-                "--root",
-                str(tmp_path / "reproduce"),
-            ]
+    base = start(tools)
+    child = propose(tools, base, module="example.layer", replacement="def f(x): return x * 2\n")
+    name = tools.plan(child)["edits"]["patch"]
+    tools.task["replay"]["cases"][-1]["edits"] = {"patch": name}
+    assert measure(tools, child, "trial")["valid"]
+    tie = pair(tools, base, child, "candidate")
+    with pytest.raises(ValueError, match="stable paired"):
+        call(tools, "promote", plan_id=child, series_ids=["bogus"])
+    assert call(tools, "promote", plan_id=child, series_ids=[tie])["plan_id"] == child
+    first = measure(tools, child, "reproduce")
+    with pytest.raises(ValueError, match="stable paired"):
+        call(
+            tools,
+            "finish",
+            plan_id=child,
+            outcome="stable_speedup",
+            run_id=first["run_id"],
+            series_id=tie,
         )
-        == 0
+    delivery = pair(tools, base, child, "delivery")
+    with pytest.raises(ValueError, match="predates"):
+        call(
+            tools,
+            "finish",
+            plan_id=child,
+            outcome="stable_speedup",
+            run_id=first["run_id"],
+            series_id=delivery,
+        )
+    final = measure(tools, child, "reproduce")
+    status = call(
+        tools,
+        "finish",
+        plan_id=child,
+        outcome="stable_speedup",
+        run_id=final["run_id"],
+        series_id=delivery,
     )
-
-
-def test_no_fallback_without_credentials(tmp_path, monkeypatch):
-    monkeypatch.setenv("FLAGSCALE_HOME", str(tmp_path / "home"))
-    config = tmp_path / "model.yaml"
-    config.write_text("provider: openai\n")
-    monkeypatch.setenv("FLAGSCALE_AGENT_CONFIG", str(config))
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    path = tmp_path / "search"
-    assert (
-        main(["run", str(Path(__file__).parent / "fixtures/replay.yaml"), "--root", str(path)]) == 2
-    )
-    assert main(["resume", str(path), "--offline"]) == 2
-    assert main(["resume", str(path)]) == 2
-    assert not (path / "runs").exists()
+    assert status["best"] == child
+    export(tools.state, tmp_path / "delivery")
+    bundle = tmp_path / "delivery/reproduce"
+    assert "+def f(x): return x * 2" in (bundle / "changes.patch").read_text()
+    assert reproduce(bundle, tmp_path / "fresh")["outcome"] == "reproduced"

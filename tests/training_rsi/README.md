@@ -1,25 +1,29 @@
 # TrainingRSI 离线回归
 
-回放输入在 [fixtures/replay.yaml](fixtures/replay.yaml)，仅供开发测试。不要在真实训练任务中引用其配置、数据或优化建议。
+[offline.py](offline.py) 只接受 `cluster.backend: replay` 的测试任务。它用固定顺序回放合成数据，覆盖候选生成、配对复测和中断恢复，不需要 GPU、SSH 或模型服务。真实实验的参数和决策由实验任务书和 Agent 提供。不要将 [fixtures/replay.yaml](fixtures/replay.yaml) 的配置、耗时或优化建议带入真实实验。
 
-从仓库根目录运行 `python -m pytest -q tests/training_rsi`，验证模拟训练、角色派发、输入隔离、受限远程执行和中断恢复。以下命令可单独验证合成回放，无需 GPU 或模型服务。
+从仓库根目录运行 `python -m pytest -q tests/training_rsi` 可执行整个测试集。单独验证回放时，先用测试入口启动，再用 Skill 入口查看记录、导出和独立复跑。
 
 ```bash
 root=$(mktemp -d)
-python flagscale_agent/skills/training-rsi/scripts/run.py run tests/training_rsi/fixtures/replay.yaml --root "$root/search" --offline
-python flagscale_agent/skills/training-rsi/scripts/run.py status "$root/search"
-python flagscale_agent/skills/training-rsi/scripts/run.py resume "$root/search"
-python flagscale_agent/skills/training-rsi/scripts/run.py export "$root/search" --out "$root/delivery"
-python flagscale_agent/skills/training-rsi/scripts/run.py reproduce "$root/delivery/reproduce" --root "$root/fresh"
+task=tests/training_rsi/fixtures/replay.yaml
+cli=flagscale_agent/skills/training-rsi/scripts/run.py
+
+python tests/training_rsi/offline.py "$task" --root "$root/search"
+python "$cli" status "$root/search"
+python "$cli" export "$root/search" --out "$root/delivery"
+python "$cli" reproduce "$root/delivery/reproduce" --root "$root/fresh"
 cat "$root/delivery/comparison/summary.md"
 ```
 
-[离线样例](fixtures/replay.yaml)的时间、loss、显存和数据标识全部为合成数据。应看到 20 次模拟启动、0 次失败、`stable_speedup`。初始基线的重算与通信并发，移除 70 ms 的重算预计节省 10 ms，样例给出的实际差值为 8 ms。再次 `resume` 不会追加实验。单独 `reproduce` 只做一次独立启动和数值核验，提速结论来自搜索中的配对复测。
+如果中途停止，用同一份任务和同一目录再次执行 `python tests/training_rsi/offline.py "$task" --root "$root/search"`。驱动会校验任务快照、接续未完成的回执，并复用已完成的结果。修改过任务后请使用新目录。Skill 的 `resume` 不会继续执行测试策略。
 
-| 想核对的内容 | 文件 |
+样例应产生 20 次模拟启动、0 次失败，结果为 `stable_speedup`。基线的重算与通信重叠，移除 70 ms 的重算预计节省 10 ms，样例给出的实际差值为 8 ms。再次执行同一回放命令不会追加实验。独立 `reproduce` 只做单次复跑和数值核验，提速结论来自搜索中的配对复测。
+
+| 核对内容 | 文件 |
 |---|---|
 | 运行条件、参考、基线、最终选择 | `search/task.json`、`delivery/history/refs.jsonl` |
-| 决策与版本记录 | `delivery/history/{turns,choices,job_results,decisions,opportunities,plans,orders}.jsonl`，有记录才生成对应文件 |
-| 预测、验证与波动 | `delivery/history/{predictions,feedback,reviews,experiments,comparisons}.jsonl`、`delivery/comparison/metrics.json` |
-| 原始训练回执及大轨迹 | `search/runs/<run_id>/`，导出包的 `delivery/history/runs/<run_id>/` 保留回执、运行参数和采集摘要，大轨迹留在采集节点 |
-| 复跑所需的输入 | `delivery/reproduce/` 下的任务快照、配置、方案、数值参考、摘要和可选补丁 |
+| 回放决策与版本记录 | `delivery/history/{decisions,opportunities,plans,orders}.jsonl` |
+| 预测、验证与波动 | `delivery/history/{predictions,feedback,experiments,comparisons}.jsonl`、`delivery/comparison/metrics.json` |
+| 原始模拟回执与采集摘要 | `search/runs/<run_id>/`、`delivery/history/runs/<run_id>/` |
+| 独立复跑用的任务、方案、数值参考、摘要和可选补丁 | `delivery/reproduce/` |

@@ -1,8 +1,10 @@
-"""Command line for new, resumed, inspected and independently replayed searches."""
+"""One-shot tools for native FlagScale-Agent sessions. No model configuration or dispatch."""
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -12,20 +14,13 @@ from pathlib import Path
 
 import yaml
 
-from .controller import Controller
+from .isolation import evidence_file
+from .operations import Tools
+from .records import Records
 from .report import export
 from .runner import BudgetExhausted, Pending
 from .state import State, digest, encode, read
 from .task import load_task, require
-
-
-def drive(controller):
-    if controller.worker.backend == "h100_ssh":
-        from .isolation import isolated
-
-        with isolated(controller.state.root):
-            return controller.drive()
-    return controller.drive()
 
 
 def reproduce(folder, root):
@@ -43,14 +38,14 @@ def reproduce(folder, root):
     )
     fresh_root(task, root)
     with closing(State(root, task)) as state:
-        controller = Controller(state)
+        tools = Tools(state)
         with state.writer():
             state.put("refs", "start", time.time())
-            controller.reference = state.put("refs", "reference", reference["run_id"])
-            state.put("references", controller.reference, reference)
-            controller.freeze(plan)
+            state.put("refs", "reference", reference["run_id"])
+            state.put("references", reference["run_id"], reference)
+            tools.freeze(plan)
             state.put("refs", "independent", plan["plan_id"])
-        return drive(controller)
+            return tools.independent()
 
 
 def fresh_root(task, root):
@@ -61,76 +56,96 @@ def fresh_root(task, root):
         )
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog="python scripts/run.py")
-    cmds = parser.add_subparsers(dest="command", required=True)
-    probe = cmds.add_parser(
-        "preflight", help="inspect H100 allocation and input identity without training"
-    )
-    probe.add_argument("source", type=Path)
-    probe.add_argument("--root", type=Path, required=True)
-    for name in ("run", "resume", "status", "export", "reproduce"):
-        p = cmds.add_parser(name)
-        if name in ("run", "reproduce"):
-            p.add_argument("source", type=Path)
-            p.add_argument("--root", type=Path, required=True)
-        else:
-            p.add_argument("root", type=Path)
-        if name == "export":
-            p.add_argument("--out", type=Path, required=True)
-        if name in ("run", "resume"):
-            mode = p.add_mutually_exclusive_group()
-            mode.add_argument(
-                "--agent",
-                choices=("openai", "anthropic"),
-                help="FlagScale provider for the coordinator and workers (default: configured provider)",
-            )
-            mode.add_argument(
-                "--offline", action="store_true", help="fixture regression only (replay backend)"
-            )
-    args = parser.parse_args(argv)
-    try:
-        if args.command == "preflight":
+def payload(args, state):
+    if args.file:
+        path = evidence_file(state.root, args.file.absolute())
+        value = read(path)
+    else:
+        value = json.loads(args.json or "{}")
+    require(isinstance(value, dict), "expected one JSON object")
+    return value
+
+
+def invoke(args):
+    cmd = args.command
+    if os.environ.get("FLAGSCALE_TASK_ID"):
+        require(
+            cmd in ("snapshot", "status"),
+            "native workers return proposals, only the main agent may submit",
+        )
+    if cmd == "reproduce":
+        return reproduce(args.source, args.root)
+    if cmd in ("init", "preflight"):
+        task = load_task(args.source)
+        fresh_root(task, args.root)
+        if cmd == "preflight":
             from .adapters import h100_ssh
 
-            task = load_task(args.source)
             require(task["cluster"]["backend"] == "h100_ssh", "preflight requires h100_ssh")
-            fresh_root(task, args.root)
             facts = h100_ssh.discover(task, args.root)
-            result = dict(
+            return dict(
                 nodes=facts["nodes"],
                 device_count=len(facts["devices"]),
                 sources=len(facts["inventory"]["sources"]),
                 input_id=digest(facts["inventory"]),
                 submitted=False,
             )
-        elif args.command == "reproduce":
-            result = reproduce(args.source, args.root)
+        with closing(State(args.root, task)) as state, state.writer():
+            return Tools(state).initialize()
+    with closing(State(args.root)) as state:
+        if cmd == "status":
+            return dict(state.status(), unfinished=[r["id"] for r in Tools(state).unfinished()])
+        if cmd == "snapshot":
+            job = payload(args, state)
+            job.setdefault("role", "coordinator")
+            require(
+                job["role"] in ("coordinator", "attribution", "design", "experiment"),
+                "unknown role",
+            )
+            with state.db:
+                state.db.execute("BEGIN")
+                return Records(state).snapshot(job.get("id", "current"), job)
+        if cmd == "export":
+            with state.writer():
+                export(state, args.out)
+            return dict(output=str(args.out.resolve()))
+        if cmd == "apply":
+            return Tools(state).apply(payload(args, state))
+        return Tools(state).resume()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python scripts/run.py")
+    cmds = parser.add_subparsers(dest="command", required=True)
+    for name, description in {
+        "preflight": "read-only remote resource check",
+        "init": "freeze task and bind resources without starting training",
+        "status": "show status and outstanding request IDs",
+        "snapshot": "read one experiment view, optionally for a specified assignment",
+        "apply": "apply one explicit JSON operation",
+        "resume": "resume only an interrupted operation",
+        "export": "export a closed experiment",
+        "reproduce": "independently execute an exported plan",
+    }.items():
+        p = cmds.add_parser(name, help=description)
+        if name in ("preflight", "init", "reproduce"):
+            p.add_argument("source", type=Path)
+            p.add_argument("--root", type=Path, required=True)
         else:
-            task = load_task(args.source) if args.command == "run" else None
-            if task:
-                fresh_root(task, args.root)
-            if task and args.offline:
-                require(task["cluster"]["backend"] == "replay", "--offline requires replay data")
-            with closing(State(args.root, task)) as state:
-                if args.command == "status":
-                    result = state.status()
-                elif args.command == "export":
-                    export(state, args.out)
-                    result = dict(output=str(args.out.resolve()))
-                else:
-                    saved = state.get("refs", "mode")
-                    mode = "offline" if args.offline else args.agent or saved or "configured"
-                    require(
-                        not saved or saved == mode, "resume must use the original decision mode"
-                    )
-                    result = drive(Controller(state, mode=mode))
+            p.add_argument("root", type=Path)
+        if name == "export":
+            p.add_argument("--out", type=Path, required=True)
+        if name in ("snapshot", "apply"):
+            group = p.add_mutually_exclusive_group(required=name == "apply")
+            group.add_argument("--json", help="inline JSON object")
+            group.add_argument("--file", type=Path, help="private JSON file inside this experiment")
+    args = parser.parse_args(argv)
+    try:
+        result = invoke(args)
         print(encode(result))
-        return (
-            1
-            if args.command in ("run", "resume", "reproduce")
+        return int(
+            args.command in ("apply", "resume", "reproduce")
             and str(result.get("outcome")).startswith("blocked")
-            else 0
         )
     except (
         OSError,

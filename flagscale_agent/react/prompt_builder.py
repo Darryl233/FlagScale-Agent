@@ -21,6 +21,8 @@ prompt — they are accessed on-demand via tools (memory_list, plan_status).
 
 from __future__ import annotations
 import os
+import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Dict
 
 from flagscale_agent.react.prompt import (
@@ -35,11 +37,42 @@ if TYPE_CHECKING:
     from flagscale_agent.react.skills import SkillManager
 
 
+SKILL_ROLE_ENV = "FLAGSCALE_SKILL_ROLE"
+_BUILTIN_SKILLS = Path(__file__).resolve().parents[1] / "skills"
+
+
+def load_skill_role(spec: str) -> str:
+    """Only bundled prompts may contribute system text, never user skill roots."""
+    if not isinstance(spec, str) or not re.fullmatch(
+        r"[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*", spec
+    ):
+        raise ValueError("skill_role must be a built-in skill/role")
+    skill, role = spec.split("/")
+    if role == "common":
+        raise ValueError("skill_role must name a specific role")
+    directory = _BUILTIN_SKILLS / skill / "system_prompts"
+    parts = []
+    for name in ("common", role):
+        path = directory / f"{name}.md"
+        try:
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError(f"unsafe built-in skill_role path for {spec}")
+            text = path.read_text(encoding="utf-8").strip()
+        except (OSError, RuntimeError, UnicodeError) as exc:
+            raise ValueError(f"cannot load built-in skill_role {spec}") from exc
+        if not text:
+            raise ValueError(f"empty built-in skill_role prompt for {spec}")
+        parts.append(text)
+    return "\n\n".join(parts)
+
+
 class PromptBuilder:
     """Assembles the system prompt from static template + optional sections + dashboard."""
 
     def __init__(self, skill_manager: "SkillManager"):
         self._skill_manager = skill_manager
+        spec = os.environ.get(SKILL_ROLE_ENV)
+        self._skill_role = load_skill_role(spec) if spec is not None else ""
         self._turn_count = 0
         # Live runtime gauges, populated by the agent before each refresh().
         # Keys (all optional): ctx_pressure (float 0..1+), evictable (int),
@@ -100,6 +133,8 @@ class PromptBuilder:
             skills=skills_summary,
             knowledge=knowledge_summary,
         )
+        if self._skill_role:
+            core += "\n\n" + self._skill_role
 
         # ── Append dashboard at the very end ──
         dashboard = self._build_dashboard(plan_context, session_dir, history=history)
@@ -146,7 +181,6 @@ class PromptBuilder:
         Renders runtime gauges (Ctx / Time / BG) from self.runtime_stats when
         the corresponding data exists — absent data renders nothing.
         """
-        import re
         parts = []
 
         # Extract the plan-level hypothesis (if any) and REMOVE it from the

@@ -1,96 +1,18 @@
-"""Run the H100 CLI end to end with synthetic model decisions and hardware receipts."""
+"""Run the H100 CLI end to end with explicit tool requests and synthetic hardware receipts."""
 
+import json
 from contextlib import closing
 from pathlib import Path
 from uuid import UUID
 
 import pytest
-from training_rsi import agent, cli
+import yaml
+from training_rsi import cli
 from training_rsi.adapters import h100_pool, h100_ssh
+from training_rsi.runner import Pending
 from training_rsi.state import State, publish, read
 
 TASK = Path(__file__).parents[2] / "tasks/training-rsi/qwen36-h100/task.yaml"
-
-
-class Decisions:
-    """Use only observations in the current role's view to choose the next action."""
-
-    def __init__(self):
-        self.roles = set()
-        self.single = False
-
-    def batch(self, views):
-        return [dict(reason="synthetic decision", **self.decide(v)) for v in views]
-
-    def decide(self, v):
-        role = v["role"]
-        self.roles.add(role)
-        if role == "experiment":
-            operation = v["assignment"]["operation"]
-            if operation == "profile":
-                return dict(
-                    operation=operation,
-                    capture=dict(global_ranks=[0, 8, 16, 24], skip_steps=3, steps=1),
-                )
-            return dict(operation=operation)
-        if role == "attribution":
-            key = "rank-8/step-4/op-0"
-            assert v["evidence"][key]["name"] == "exchange"
-            return dict(
-                points=[
-                    dict(
-                        name="transport",
-                        type="schedule",
-                        level="distributed",
-                        source=key,
-                        observation="exposed exchange",
-                        hypothesis="protocol matters",
-                    )
-                ]
-            )
-        if role == "design":
-            return dict(
-                opportunities=[v["opportunities"][0]["opportunity_id"]],
-                edits={"NCCL_PROTO": "Simple"},
-                estimate=dict(
-                    peak_gib=[65] * 32,
-                    step_ms=750,
-                    uncertainty_ms=5,
-                    basis="same workspaces, shorter exchange",
-                ),
-                validation="check effective protocol and compare whole steps",
-            )
-        assert role == "coordinator" and "layout_examples" not in v
-        assert len(v["cluster"]["nodes"]) == 4
-        assert "task/guide.md" in v["files"]
-        if not v["plans"]:
-            layouts = [
-                dict(tp=2, pp=1, cp=1, ep=4, etp=2, mbs=mb, edits={"sequence_parallel": True})
-                for mb in (1, 2)
-            ]
-            return dict(action="screen", layouts=layouts[:1] if self.single else layouts)
-        if not v["baseline"]:
-            if v["recent"][-1]["action"] == "baseline":
-                assert self.single and "rejected" in v["recent"][-1]["result"]
-                return dict(action="finish")
-            return dict(action="baseline")
-        if v["best"] != v["baseline"]:
-            return dict(action="finish")
-        assert v["used"]["decisions"] < 12, v["recent"][-1]
-        job = dict(role="experiment", plan_id=v["baseline"], goal="inspect the measured branch")
-        profile = next((r for r in v["runs"] if r["kind"] == "profile"), None)
-        if not profile:
-            job.update(operation="profile")
-        elif not v["opportunities"]:
-            job.update(role="attribution", run_id=profile["run_id"])
-        elif not v["predictions"]:
-            job.update(role="design")
-        else:
-            job.update(
-                plan_id=v["predictions"][0]["plan_id"],
-                operation="retest" if v["feedback"] else "trial",
-            )
-        return dict(action="dispatch", jobs=[job])
 
 
 class Hardware:
@@ -98,7 +20,6 @@ class Hardware:
         self.orders = []
         self.devices = [f"GPU-{UUID(int=i)}" for i in range(32)]
         self.truncate_reference = False
-        self.policy = Decisions()
 
     def discover(self, task, root):
         cluster = task["cluster"]
@@ -183,14 +104,166 @@ def hardware(monkeypatch, tmp_path):
     monkeypatch.setattr(h100_pool, "ssh", lambda *a, **k: pytest.fail("no live SSH in this test"))
     monkeypatch.setattr(h100_ssh, "discover", hw.discover)
     monkeypatch.setattr(h100_ssh, "execute", hw.execute)
-    monkeypatch.setattr(agent, "AgentPolicy", lambda *a, **k: hw.policy)
     return hw
 
 
-def test_h100_search_to_independent_reproduction(hardware, tmp_path):
+class Session:
+    """Issue one CLI request at a time and read the same JSON as the native agent."""
+
+    def __init__(self, root, capsys, task=TASK):
+        self.root = str(root)
+        self.capsys = capsys
+        self.command(["init", str(task), "--root", self.root])
+
+    def command(self, args, expected=0):
+        code = cli.main(args)
+        captured = self.capsys.readouterr()
+        assert code == expected, (args, captured)
+        if code == 0:
+            return json.loads(captured.out)
+
+    def snapshot(self, role="coordinator", **fields):
+        job = dict(role=role, **fields)
+        return self.command(["snapshot", self.root, "--json", json.dumps(job)])
+
+    def apply(self, key, action, reason, *, expected=0, **fields):
+        request = dict(id=key, action=action, reason=reason, **fields)
+        return self.command(["apply", self.root, "--json", json.dumps(request)], expected)
+
+    def layout(self, mbs):
+        result = self.apply(
+            f"layout-{mbs}",
+            "layout",
+            "vary micro batch with fixed partition",
+            layout=dict(tp=2, pp=1, cp=1, ep=4, etp=2, mbs=mbs),
+            edits=dict(sequence_parallel=True),
+        )
+        return result["plan_id"]
+
+    def measure(self, key, plan, kind, *, valid=True, **fields):
+        run = self.apply(
+            key, "measure", f"check {kind} for {plan}", plan_id=plan, kind=kind, **fields
+        )
+        assert run["valid"] is valid, run
+        return run["run_id"]
+
+    def first_screen(self):
+        first = self.layout(1)
+        self.measure("smoke-1", first, "smoke")
+        self.measure("short", first, "screen_reference")
+        self.measure("screen-1", first, "screen")
+        return first
+
+    def baseline(self):
+        second = self.layout(2)
+        self.measure("smoke-2", second, "smoke")
+        self.measure("screen-2", second, "screen")
+        self.apply("base", "baseline", "second screen was faster", plan_id=second)
+        assert self.snapshot()["baseline"] == second
+        return second
+
+    def verify_speedup(self, base, candidate):
+        series = self.apply(
+            "candidate",
+            "compare",
+            "test against current best",
+            control=base,
+            candidate=candidate,
+            purpose="candidate",
+        )
+        assert self.snapshot()["best"] == base
+        self.apply(
+            "promote",
+            "promote",
+            "stable paired improvement",
+            plan_id=candidate,
+            series_ids=[series["series_id"]],
+        )
+        assert self.snapshot()["best"] == candidate
+        proof = self.apply(
+            "delivery",
+            "compare",
+            "repeat comparison for delivery",
+            control=base,
+            candidate=candidate,
+            purpose="delivery",
+        )
+        run = self.measure("winner-replay", candidate, "reproduce")
+        self.apply(
+            "finish",
+            "finish",
+            "independent replay verified",
+            plan_id=candidate,
+            outcome="stable_speedup",
+            series_id=proof["series_id"],
+            run_id=run,
+        )
+
+
+def test_h100_search_to_independent_reproduction(hardware, tmp_path, capsys):
     root, out, independent = [tmp_path / name for name in ("search", "out", "independent")]
-    assert cli.main(["run", str(TASK), "--root", str(root)]) == 0
-    assert hardware.policy.roles == {"coordinator", "attribution", "design", "experiment"}
+    session = Session(root, capsys)
+    initial = session.snapshot()
+    assert not initial["plans"] and "layout_examples" not in initial
+    assert len(initial["cluster"]["nodes"]) == 4
+    assert Path(initial["files"]["task/guide.md"]).is_file()
+    assert not hardware.orders
+    first = session.first_screen()
+    base = session.baseline()
+    assert [r["kind"] for r in hardware.orders] == [
+        "smoke",
+        "screen_reference",
+        "screen",
+        "smoke",
+        "screen",
+    ]
+    capture = dict(global_ranks=[0, 8, 16, 24], skip_steps=3, steps=1)
+    profile = session.measure("profile", base, "profile", capture=capture)
+    assert session.measure("profile", base, "profile", capture=capture) == profile
+    assert sum(r["kind"] == "profile" for r in hardware.orders) == 1
+    attribution = session.snapshot("attribution", plan_id=base, run_id=profile)
+    source = "rank-8/step-4/op-0"
+    assert attribution["evidence"][source]["name"] == "exchange"
+    findings = session.apply(
+        "attribute",
+        "attribute",
+        "test the communication bottleneck",
+        plan_id=base,
+        run_id=profile,
+        points=[
+            dict(
+                name="transport",
+                type="schedule",
+                level="distributed",
+                source=source,
+                observation="exposed exchange",
+                hypothesis="protocol matters",
+                conditions="same topology and batch",
+            )
+        ],
+    )
+    design = session.snapshot("design", plan_id=base)
+    assert findings["opportunities"] == [design["opportunities"][0]["opportunity_id"]]
+    candidate = session.apply(
+        "design",
+        "design",
+        "shorten exposed exchange",
+        plan_id=base,
+        opportunities=findings["opportunities"],
+        edits={"NCCL_PROTO": "Simple"},
+        estimate=dict(
+            peak_gib=[65] * 32,
+            step_ms=750,
+            uncertainty_ms=5,
+            basis="same workspaces, shorter exchange",
+        ),
+        validation="check effective protocol and compare whole steps",
+    )["plan_id"]
+    assert hardware.orders[-1]["kind"] == "profile"
+    session.measure("trial", candidate, "trial")
+    assert session.snapshot()["feedback_to_review"]
+    session.measure("formal", first, "reference")
+    session.verify_speedup(base, candidate)
     with closing(State(root)) as state:
         status = state.status()
         assert status["outcome"] == "stable_speedup" and status["failed"] == 0
@@ -217,7 +290,7 @@ def test_h100_search_to_independent_reproduction(hardware, tmp_path):
             assert row["window"]["count"] == 30
     assert metrics["comparisons"][-1]["purpose"] == "delivery"
     assert metrics["comparisons"][-1]["step_reduction"] == pytest.approx(1 / 9)
-    assert metrics["measurements"][-1]["purpose"] == "winner_replay"
+    assert metrics["measurements"][-1]["purpose"] == "tool-winner-replay"
     bundle = out / "reproduce"
     reference = read(bundle / "reference.json")
     assert reference["run_id"] == formal and len(reference["updates"]) == 100
@@ -246,54 +319,149 @@ def test_h100_search_to_independent_reproduction(hardware, tmp_path):
 @pytest.mark.parametrize(
     "single,expected", [(True, "blocked_no_baseline"), (False, "blocked_reference")]
 )
-def test_h100_insufficient_evidence_cannot_ship(hardware, tmp_path, single, expected):
-    hardware.policy.single = single
-    hardware.truncate_reference = not single
+def test_h100_insufficient_evidence_cannot_ship(hardware, tmp_path, capsys, single, expected):
     root, out = tmp_path / "search", tmp_path / "out"
-    assert cli.main(["run", str(TASK), "--root", str(root)]) == 1
+    session = Session(root, capsys)
+    first = session.first_screen()
+    if single:
+        session.apply("base", "baseline", "only one screen", plan_id=first, expected=2)
+    else:
+        session.baseline()
+        hardware.truncate_reference = True
+        failed = session.measure("formal", first, "reference", valid=False)
+    session.apply("finish", "finish", "missing required evidence", outcome=expected, expected=1)
+    assert session.snapshot()["best"] is None
     with closing(State(root)) as state:
         assert state.status()["outcome"] == expected
         assert not state.status()["best"] and not state.rows("comparisons")
         if single:
             assert not state.get("refs", "baseline")
         else:
-            assert state.get("decisions", "failed-reference")["reason"] == "incomplete_updates"
+            assert state.get("experiments", failed)["reason"] == "incomplete_updates"
+            assert not state.get("refs", "formal_reference")
     assert not any(o["kind"] in ("retest", "reproduce") for o in hardware.orders)
     assert cli.main(["export", str(root), "--out", str(out)]) == 0
     assert not (out / "reproduce").exists()
 
 
-def test_new_layout_can_win_without_overwriting_initial_baseline(hardware, tmp_path):
-    class Branch(Decisions):
-        def decide(self, v):
-            if v["role"] != "coordinator" or not v["baseline"] or v["best"] != v["baseline"]:
-                return super().decide(v)
-            if len(v["plans"]) == 2:
-                return dict(
-                    action="screen",
-                    layouts=[
-                        dict(
-                            tp=2, pp=1, cp=1, ep=4, etp=2, mbs=4, edits={"sequence_parallel": True}
-                        )
-                    ],
-                )
-            assert v["used"]["decisions"] < 5
-            pid = next(p["plan_id"] for p in v["plans"] if p["layout"]["mbs"] == 4)
-            return dict(
-                action="dispatch",
-                jobs=[
-                    dict(
-                        role="experiment",
-                        plan_id=pid,
-                        operation="retest",
-                        goal="verify a new branch",
-                    )
-                ],
-            )
+def test_resume_only_completes_the_interrupted_measurement(hardware, tmp_path, capsys, monkeypatch):
+    session = Session(tmp_path / "interrupted", capsys)
+    plan = session.layout(1)
+    assert not hardware.orders
 
-    hardware.policy = Branch()
+    def disconnect(*args):
+        hardware.execute(*args)
+        raise Pending("connection lost after writing receipt")
+
+    monkeypatch.setattr(h100_ssh, "execute", disconnect)
+    session.apply("smoke", "measure", "verify startup", plan_id=plan, kind="smoke", expected=2)
+    run = hardware.orders[0]["run_id"]
+    pending = session.snapshot()
+    assert pending["pending"] == [run]
+    assert [req["id"] for req in pending["pending_requests"]] == ["smoke"]
+    resumed = session.command(["resume", session.root])
+    assert resumed["run_id"] == run and resumed["valid"]
+    assert not session.snapshot()["pending_requests"]
+    session.command(["resume", session.root])
+    assert len(hardware.orders) == 1
+
+
+def test_baseline_and_formal_reference_are_separate_explicit_requests(hardware, tmp_path, capsys):
+    session = Session(tmp_path / "choice", capsys)
+    first = session.first_screen()
+    other = session.layout(2)
+    session.measure("smoke-2", other, "smoke")
+    session.measure("screen-2", other, "screen")
+    before = len(hardware.orders)
+    # The first screen is slower. It is still a valid explicit control.
+    session.apply("base", "baseline", "keep original partition as control", plan_id=first)
+    session.apply(
+        "wrong", "measure", "different partition", plan_id=other, kind="reference", expected=2
+    )
+    session.apply(
+        "compare",
+        "compare",
+        "formal evidence missing",
+        control=first,
+        candidate=other,
+        purpose="candidate",
+        expected=2,
+    )
+    view = session.snapshot()
+    assert view["baseline"] == first and not view["formal_reference"]
+    assert len(hardware.orders) == before
+
+
+def test_bad_module_does_not_leave_a_partial_design_or_block_a_retry(hardware, tmp_path, capsys):
+    task = yaml.safe_load(TASK.read_text())
+    task.pop("guide")
+    source = tmp_path / "layer.py"
+    original = "def scale(x):\n    return x + x\n"
+    source.write_text(original)
+    task["search"]["editable_modules"] = {
+        "model.layer": dict(source=source.name, extra_gib=[0] * 32)
+    }
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(yaml.safe_dump(task))
+    session = Session(tmp_path / "edit", capsys, task_file)
+    session.first_screen()
+    base = session.baseline()
+    before = len(hardware.orders)
+    screen = hardware.orders[-1]["run_id"]
+    result = session.apply(
+        "point",
+        "attribute",
+        "check local compute",
+        plan_id=base,
+        run_id=screen,
+        points=[
+            dict(
+                name="scale",
+                level="kernel",
+                type="compute",
+                source=screen,
+                observation="two uses of the same input",
+                hypothesis="fold duplicate reads",
+                conditions="same dtype and shape",
+            )
+        ],
+    )
+    fields = dict(
+        module="model.layer",
+        plan_id=base,
+        opportunities=result["opportunities"],
+        validation="confirm loaded implementation and loss",
+        estimate=dict(peak_gib=[65] * 32, step_ms=850, uncertainty_ms=5, basis="unchanged shapes"),
+    )
+    session.apply(
+        "bad", "design", "compile invalid draft", replacement="def scale(", expected=2, **fields
+    )
+    rejected = session.snapshot("design", plan_id=base)
+    assert not rejected["pending_requests"] and not rejected["patches"]
+    assert not rejected["predictions"] and len(rejected["plans"]) == 2
+    result = session.apply(
+        "fixed",
+        "design",
+        "use a scalar factor",
+        replacement=original.replace("x + x", "2 * x"),
+        **fields,
+    )
+    accepted = session.snapshot("design", plan_id=base)
+    diff = Path(accepted["files"]["patch/" + result["plan_id"]])
+    assert "2 * x" in diff.read_text() and source.read_text() == original
+    assert len(hardware.orders) == before
+
+
+def test_new_layout_can_win_without_overwriting_initial_baseline(hardware, tmp_path, capsys):
     root = tmp_path / "branch"
-    assert cli.main(["run", str(TASK), "--root", str(root)]) == 0
+    session = Session(root, capsys)
+    first = session.first_screen()
+    base = session.baseline()
+    branch = session.layout(4)
+    session.measure("smoke-4", branch, "smoke")
+    session.measure("screen-4", branch, "screen")
+    session.measure("formal", first, "reference")
+    session.verify_speedup(base, branch)
     with closing(State(root)) as state:
         status = state.status()
         assert status["outcome"] == "stable_speedup"

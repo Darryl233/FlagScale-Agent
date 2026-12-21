@@ -1,4 +1,4 @@
-"""Single controller, immutable event history. Files are published before their pointers."""
+"""Single writer, immutable event history. Files are published before their pointers."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ class State:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
-                raise Conflict("another controller owns this task") from e
+                raise Conflict("another writer owns this task") from e
             yield
 
     def get(self, kind, key):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from graphlib import TopologicalSorter
-from itertools import combinations
 
 from .state import digest
 from .task import number, require
@@ -118,7 +117,7 @@ def estimate_candidate(task, measured, answer):
         "describe peak lifetimes, exposed work, overhead and uncertainty",
     )
     elapsed = number(estimate["step_ms"], "step_ms", minimum=0.001)
-    uncertainty = number(estimate["uncertainty_ms"], "uncertainty_ms")
+    number(estimate["uncertainty_ms"], "uncertainty_ms")
     savings = measured["mean_ms"] - elapsed
     fits = all(h + task["search"]["margin_gib"] <= c for h, c in zip(peak, capacity))
     return dict(
@@ -127,7 +126,6 @@ def estimate_candidate(task, measured, answer):
         predicted_ms=elapsed,
         estimate=estimate,
         savings_ms=savings,
-        priority=(savings - uncertainty) / task["search"]["estimate_s"],
     )
 
 
@@ -152,26 +150,6 @@ def attribute(plan, profile):
     return items
 
 
-def compose(items, width=2):
-    for size in range(1, min(width, len(items)) + 1):
-        for group in combinations(items, size):
-            names = {o["name"] for o in group}
-            if any(
-                not set(o.get("requires", [])) <= names
-                or names.intersection(o.get("conflicts", []))
-                for o in group
-            ):
-                continue
-            edits = {}
-            for o in group:
-                if any(k in edits and edits[k] != v for k, v in o["edits"].items()):
-                    break
-                edits.update(o["edits"])
-            else:
-                if edits:
-                    yield group, edits
-
-
 def predict(task, measured, trace, group):
     cap = measured.get("capacity_gib", task["cluster"]["capacity_gib"])
     high = measured["peak_gib"].copy()
@@ -193,7 +171,7 @@ def predict(task, measured, trace, group):
     state = (
         "fits" if all(h + task["search"]["margin_gib"] <= c for h, c in zip(high, cap)) else "over"
     )
-    result = {"memory": state, "peak_gib": high, "predicted_ms": None, "priority": 0.0}
+    result = {"memory": state, "peak_gib": high, "predicted_ms": None}
     if state != "fits":
         return result
     events = trace.get("events")
@@ -212,7 +190,6 @@ def predict(task, measured, trace, group):
         predicted_ms=candidate,
         savings_ms=savings,
         replay_error_ms=err,
-        priority=(savings - err) / task["search"]["estimate_s"],
     )
     if err >= abs(savings):
         result["request"] = "replay uncertainty exceeds savings, verify directly"

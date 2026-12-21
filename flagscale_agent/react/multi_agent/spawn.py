@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from flagscale_agent.react.paths import get_tasks_dir
+from flagscale_agent.react.prompt_builder import SKILL_ROLE_ENV, load_skill_role
 from flagscale_agent.react.tools.base import Tool
 
 from .contract import (
@@ -682,7 +683,8 @@ class SpawnWorkerTool(Tool):
                     "dirs; output_ptr must be inside one of them), forbidden "
                     "(list[str]), max_minutes (number), reviewer (bool; set "
                     "true for a read-only review task so its contract carries "
-                    "the reviewer-discipline lines)."
+                    "the reviewer-discipline lines), skill_role (optional "
+                    "built-in skill/role system prompt, independent of role)."
                 ),
             },
             "acceptance": {
@@ -754,6 +756,11 @@ class SpawnWorkerTool(Tool):
         # below — the role a worker carries is declared at spawn time here, not
         # re-derived from prose.
         env["FLAGSCALE_TASK_ROLE"] = resolve_role(c.constraints) or ""
+        # A child opts in independently, including when resuming its contract.
+        env.pop(SKILL_ROLE_ENV, None)
+        if "skill_role" in c.constraints:
+            load_skill_role(c.constraints["skill_role"])
+            env[SKILL_ROLE_ENV] = c.constraints["skill_role"]
         env["FLAGSCALE_PARENT_TRACE"] = json.dumps(
             (c.parent or {}).get("parent_trace", []))
         env["FLAGSCALE_CONTRACT_PATH"] = str(self._ledger.task_dir(c.id) / "contract.prompt")
@@ -936,7 +943,8 @@ class SpawnWorkerTool(Tool):
                 },
             )
             c.validate(check_inputs_exist=True)
-        except ContractError as e:
+            env = self._build_env(c)
+        except ValueError as e:
             return f"ERROR: contract validation failed: {e}"
 
         # ── 5. create the ledger entry (content-addressed dedup) ─────────────
@@ -960,9 +968,8 @@ class SpawnWorkerTool(Tool):
             return f"ERROR: failed to write contract file: {e}"
 
         # ── 7. spawn (tty-safe) ──────────────────────────────────────────────
-        env = self._build_env(c)
         if _env:
-            env.update(_env)
+            env.update({k: v for k, v in _env.items() if k != SKILL_ROLE_ENV})
         env["FLAGSCALE_CONTRACT_PATH"] = str(contract_path)
         log_path = self.worker_log_path(c.id)
         # Freeze the log location on the TASK, not on the caller's session: a
