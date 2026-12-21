@@ -34,6 +34,7 @@ EXPECTED_SKILLS = {
     "train-run",
     "train-monitor",
     "train-reproduce",
+    "training-rsi",
     "train-precision-alignment",
     "ops-discipline",
     "workspace-layout",

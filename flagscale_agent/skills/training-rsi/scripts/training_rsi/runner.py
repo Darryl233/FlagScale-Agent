@@ -131,7 +131,7 @@ class ExperimentWorker:
             pass
         with (work / "supervisor.log").open("w") as log:
             p = subprocess.Popen(
-                [sys.executable, "-m", __spec__.name, str(work)],
+                [sys.executable, Path(__file__).parents[1] / "supervise.py", str(work)],
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -168,7 +168,3 @@ class ExperimentWorker:
             result.update(valid=False, reason=str(e))
         publish(self.state.root / "orders" / order["order_id"] / "out/result.json", result)
         return self.state.put("experiments", rid, result)
-
-
-if __name__ == "__main__":
-    supervise(Path(sys.argv[1]))

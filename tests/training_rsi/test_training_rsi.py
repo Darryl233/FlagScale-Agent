@@ -3,19 +3,19 @@ from pathlib import Path
 
 import pytest
 import yaml
+from training_rsi.adapters import replay
+from training_rsi.cli import main
+from training_rsi.controller import Controller
+from training_rsi.design import compose, peaks, predict, replay as step
+from training_rsi.layouts import check_layout, make_plan
+from training_rsi.runner import ExperimentWorker, Pending
+from training_rsi.state import Conflict, State, publish, read
+from training_rsi.task import load_task
+from training_rsi.verify import validate_run
 
-from flagscale_agent.tools.training_rsi.__main__ import main
-from flagscale_agent.tools.training_rsi.adapters import replay
-from flagscale_agent.tools.training_rsi.agent import TrainingRSITool
-from flagscale_agent.tools.training_rsi.controller import Controller
-from flagscale_agent.tools.training_rsi.design import compose, peaks, predict, replay as step
-from flagscale_agent.tools.training_rsi.layouts import check_layout, make_plan
-from flagscale_agent.tools.training_rsi.runner import ExperimentWorker, Pending
-from flagscale_agent.tools.training_rsi.state import Conflict, State, publish, read
-from flagscale_agent.tools.training_rsi.task import load_task
-from flagscale_agent.tools.training_rsi.verify import validate_run
-
-EXAMPLE = Path(__file__).resolve().parents[2] / "examples/training_rsi/task.yaml"
+EXAMPLE = (
+    Path(__file__).resolve().parents[2] / "flagscale_agent/skills/training-rsi/examples/task.yaml"
+)
 
 
 @pytest.fixture
@@ -215,22 +215,55 @@ def test_memory_and_resources(task):
         step(events, ["unknown"])
 
 
-def test_agent_actions_and_readonly_hints(state, tmp_path):
+def test_agent_actions_and_readonly_hints(state):
     seen = []
 
     def policy(view):
-        seen.append(view["role"])
-        tool = TrainingRSITool(view, tmp_path / (view["role"] + ".json"))
-        assert json.loads(tool.execute("snapshot"))["knowledge"]["status"] == "TimeoutError"
-        assert "ERROR" in tool.execute("decide", ["foreign"], "test")
-        tool.execute("decide", list(view["options"]), "test")
-        return read(tool.output)
+        seen.append(view)
+        assert view["knowledge"]["status"] == "TimeoutError"
+        return dict(order=list(view["options"]), reason=f"decision-{view['role']}")
 
     def unavailable(query):
         raise TimeoutError()
 
-    Controller(state, policy=policy, reader=unavailable).drive()
-    assert seen == ["screen", "attribute", "diagnose", "design"]
+    result = Controller(state, policy=policy, reader=unavailable).drive()
+    assert result["outcome"] == "stable_speedup"
+    assert [v["role"] for v in seen] == [
+        "screen",
+        "experiment",
+        "attribute",
+        "diagnose",
+        "design",
+        "experiment",
+    ]
+    screen, initial, main, diagnose, design, final = seen
+    assert screen["model"]["seq_length"] == 128
+    assert screen["trusted_layout"]["tp"] == 1
+    assert {r["kind"] for r in initial["options"].values()} == {"smoke", "screen"}
+    assert main["review"] == "decision-experiment"
+    assert diagnose["focus"] == "decision-attribute"
+    assert diagnose["capture"]["global_ranks"] == [0, 1]
+    assert set(design["opportunities"]) == set(diagnose["options"])
+    child = next(iter(design["options"].values()))
+    parent = design["parents"][child["parent_plan_id"]]
+    assert parent["mean_ms"] == diagnose["measurement"]["mean_ms"]
+    assert parent["diagnosis"] == "decision-diagnose"
+    assert any(c["purpose"] == "delivery" for c in final["comparisons"])
+    assert set(initial["options"]).isdisjoint(final["options"])
+    assert len(initial["options"]) + len(final["options"]) == result["runs"]
+    assert all("trace" not in run for run in final["options"].values())
+
+
+def test_non_authoritative_review_cannot_change_verdict(state):
+    def policy(view):
+        if view["role"] == "experiment":
+            return dict(order=["unknown"], reason="invalid review")
+        return dict(order=list(view["options"]), reason="test")
+
+    status = Controller(state, policy=policy).drive()
+    assert status["outcome"] == "stable_speedup"
+    assert state.get("decisions", "review-final")["action"] == "review_unavailable"
+    assert state.get("choices", "review-final") is None
 
 
 def test_frozen_task_spec(tmp_path):

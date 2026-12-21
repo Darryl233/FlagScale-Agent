@@ -2,16 +2,14 @@
 
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
-
-from flagscale_agent.tools.training_rsi.adapters import ascend_pair
-from flagscale_agent.tools.training_rsi.layouts import check_layout, make_plan
-from flagscale_agent.tools.training_rsi.runner import ExperimentWorker
-from flagscale_agent.tools.training_rsi.state import State, publish, read
-from flagscale_agent.tools.training_rsi.task import load_task
+from training_rsi.adapters import ascend_pair
+from training_rsi.layouts import check_layout, make_plan
+from training_rsi.runner import ExperimentWorker
+from training_rsi.state import State, publish, read
+from training_rsi.task import load_task
 
 LAUNCHER = """import sys,json,base64,hashlib
 from pathlib import Path
@@ -64,7 +62,9 @@ def paired(tmp_path):
         ),
     )
     task = yaml.safe_load(
-        (Path(__file__).parents[2] / "examples/training_rsi/task.yaml").read_text()
+        (
+            Path(__file__).parents[2] / "flagscale_agent/skills/training-rsi/examples/task.yaml"
+        ).read_text()
     )
     task.pop("replay")
     task["cluster"] = dict(
@@ -103,24 +103,36 @@ def test_supervised_launcher(tmp_path):
     state.close()
 
 
-def test_profile_indices(tmp_path, monkeypatch):
+def test_profile_indices(tmp_path):
     task = paired(tmp_path)
     plan = make_plan(task, check_layout(task, {}))
     folder = tmp_path / "profile"
     order = dict(kind="profile", run_id="R1", capture={"global_ranks": [0, 16], "steps": 2})
-    monkeypatch.setattr(
-        ascend_pair,
-        "import_module",
-        lambda name: SimpleNamespace(
-            query=lambda folder, ranks: dict(profiles=[{"steps": [1, 2]}])
-        ),
-    )
     for rank in (0, 16):
         publish(
             folder / f"traces/rank-{rank}/capture.json",
             dict(global_rank=rank, status="complete", captured_steps=2),
         )
+        publish(
+            folder / f"traces/rank-{rank}/export/kernel_details.csv",
+            "Rank ID,Step Id,Name,Start Time(us),Duration(us)\n"
+            f"{rank},1,MatMul,1000,3000\n"
+            f"{rank},1,Reduce,2000,1000\n"
+            f"{rank},1,MatMul,5000,1000\n"
+            f"{rank},2,MatMul,7000,2000\n",
+        )
     receipt = ascend_pair.collect_trace(task, plan, order, folder)
+    profiles = receipt["trace"]["summary"]["profiles"]
+    assert [p["rank"] for p in profiles] == [0, 16]
+    step = profiles[1]["steps"][0]
+    assert step["span_ms"] == 5 and step["busy_union_ms"] == 4 and step["gap_ms"] == 1
+    assert step["hotspots"][0] == dict(name="MatMul", calls=2, sum_ms=4, first_line=2)
+    publish(
+        folder / "traces/rank-16/export/kernel_details.csv",
+        "Rank ID,Step Id,Name,Start Time(us),Duration(us)\n0,1,MatMul,0,1000\n",
+    )
+    with pytest.raises(ValueError, match="rank mismatch"):
+        ascend_pair.collect_trace(task, plan, order, folder)
     assert receipt["profiler"] and receipt["captured_ranks"] == [0, 16]
     order["capture"]["steps"] = 3
     with pytest.raises(ValueError, match="incomplete"):

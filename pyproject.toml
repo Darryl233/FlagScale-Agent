@@ -65,14 +65,13 @@ Homepage = "https://github.com/flagos-ai/FlagScale-Agent"
 
 [project.scripts]
 flagscale-agent = "flagscale_agent.cli:app_entry"
-flagscale-training-rsi-worker = "flagscale_agent.tools.training_rsi.agent:worker_main"
 
 [tool.setuptools.packages.find]
 include = ["flagscale_agent*"]
 exclude = ["**/__pycache__", "**/__pycache__/**", "tests*"]
 
 [tool.setuptools.package-data]
-"flagscale_agent" = ["**/*.yaml", "**/*.yml", "**/*.md"]
+"flagscale_agent" = ["**/*.yaml", "**/*.yml", "**/*.md", "skills/training-rsi/scripts/**/*.py"]
 
 [tool.ruff]
 line-length = 100

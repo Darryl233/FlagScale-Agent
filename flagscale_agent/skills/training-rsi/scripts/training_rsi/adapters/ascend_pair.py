@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 from copy import deepcopy
-from importlib import import_module
 from pathlib import Path
 
 import yaml
@@ -19,6 +18,7 @@ from ..layouts import FIELDS
 from ..state import digest, encode, publish, read
 from ..task import load_yaml, require
 from .observe import file_hash
+from .profile import summarize_rank
 
 
 def invoke(launcher, *args, timeout=60):
@@ -190,21 +190,12 @@ def normalize(task, plan, order, records, validation):
 
 
 def collect_trace(task, plan, order, folder):
-    query = import_module(
-        "flagscale_agent.skills.ascend-train-perf.scripts.ascend_profile_query"
-    ).query
     capture = order["capture"]
     ranks = capture["global_ranks"]
-    summary = query(folder, ranks=ranks)
-    for rank in ranks:
-        rec = read(folder / f"traces/rank-{rank}/capture.json")
-        require(
-            rec["global_rank"] == rank
-            and rec["status"] == "complete"
-            and rec["captured_steps"] == capture["steps"],
-            "incomplete capture",
-        )
-    require(all(p["steps"] for p in summary["profiles"]), "missing profile step")
+    summary = dict(
+        ranks=ranks,
+        profiles=[summarize_rank(folder, rank, capture["steps"]) for rank in ranks],
+    )
     trace = {"summary": summary, "opportunities": []}
     if (folder / "evidence.json").is_file():
         trace.update(read(folder / "evidence.json"))

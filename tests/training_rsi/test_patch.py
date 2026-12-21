@@ -4,12 +4,11 @@ from pathlib import Path
 
 import pytest
 import yaml
-
-from flagscale_agent.tools.training_rsi.__main__ import main
-from flagscale_agent.tools.training_rsi.adapters.observe import Overlay
-from flagscale_agent.tools.training_rsi.microbench import probe
-from flagscale_agent.tools.training_rsi.patches import freeze
-from flagscale_agent.tools.training_rsi.state import publish
+from training_rsi.adapters.observe import Overlay
+from training_rsi.cli import main
+from training_rsi.microbench import probe
+from training_rsi.patches import freeze
+from training_rsi.state import publish
 
 
 def test_overlay_module_and_bundle(tmp_path, monkeypatch):
@@ -37,7 +36,9 @@ def test_overlay_module_and_bundle(tmp_path, monkeypatch):
         sys.modules.pop(module, None)
     assert target.read_text() == original
     task = yaml.safe_load(
-        (Path(__file__).parents[2] / "examples/training_rsi/task.yaml").read_text()
+        (
+            Path(__file__).parents[2] / "flagscale_agent/skills/training-rsi/examples/task.yaml"
+        ).read_text()
     )
     task["replay"]["cases"][0]["trace"] = {"opportunities": []}
     task["replay"]["cases"][-1]["edits"] = {"patch": "fusion"}

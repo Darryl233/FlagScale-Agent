@@ -121,7 +121,7 @@ def export(state, out: Path):
         publish(rep / "task.json", state.task)
         publish(
             rep / "README.md",
-            f"# {label}\n\n在安装本版 FlagScale-Agent 的环境中，从此目录执行\n\n"
-            "```bash\npython -m flagscale_agent.tools.training_rsi reproduce . --root ./fresh-run\n```\n",
+            f"# {label}\n\n将 SKILL_DIR 设为 training-rsi Skill 的绝对路径，从此目录执行\n\n"
+            '```bash\npython "$SKILL_DIR/scripts/run.py" reproduce . --root ./fresh-run\n```\n',
         )
     return metrics

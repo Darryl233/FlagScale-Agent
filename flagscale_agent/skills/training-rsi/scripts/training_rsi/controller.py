@@ -8,6 +8,7 @@ from statistics import mean
 import yaml
 
 from . import design, hints, layouts, patches
+from .agent import validate_decision
 from .runner import BudgetExhausted, ExperimentWorker
 from .state import digest, publish
 from .task import require
@@ -26,6 +27,7 @@ class Controller:
         self.seen = set()
         self.reference = None
         self.pair_cost = 2 * self.measurement["pairs"]
+        self.review_batch = {}
 
     def note(self, key, action, **data):
         return self.state.put("decisions", key, dict(action=action, **data))
@@ -50,17 +52,38 @@ class Controller:
             **context,
         )
         decision = {"order": list(options), "reason": "default evidence ranking"}
-        if self.policy and (options or context.get("allowed_switches")):
+        if self.policy and (options or context.get("evidence")):
+            # Pass only optimization inputs, never the launcher environment, dataset,
+            # checkpoint, complete training template or original source files.
+            model = {
+                **self.task.get("template", {}).get("train", {}).get("model", {}),
+                **self.task["model"],
+            }
+            status = self.state.status()
+            view.update(
+                model={
+                    k: model[k]
+                    for k in (
+                        "num_layers",
+                        "seq_length",
+                        "hidden_size",
+                        "num_attention_heads",
+                        "num_experts",
+                    )
+                    if k in model
+                },
+                backend=status["backend"],
+                topology=self.task["cluster"].get("topology"),
+                baseline=status["baseline"],
+                measurement_rules=self.measurement,
+                budget=self.task.get("budget", {}),
+                used=dict(runs=status["runs"], device_hours=status["device_hours"]),
+                margin_gib=self.search["margin_gib"],
+                estimate_s=self.search["estimate_s"],
+            )
             decision = self.policy(view)
-            if decision.get("proposal") is not None:
-                from .agent import valid_proposal
-
-                require(
-                    valid_proposal(view, decision["proposal"]),
-                    "unobserved event or unsupported switch",
-                )
+        validate_decision(view, decision)
         order = decision["order"]
-        require(sorted(order) == sorted(options) and decision["reason"], "invalid agent selection")
         self.state.put("choices", key, dict(**view, **decision))
         return order
 
@@ -75,7 +98,54 @@ class Controller:
         return pid
 
     def run(self, plan, kind, key, **kw):
-        return self.worker.execute(plan, kind, key, self.reference, **kw)
+        result = self.worker.execute(plan, kind, key, self.reference, **kw)
+        if self.policy:
+            # Exclude raw profiles. Batch by search round, including replayed runs on resume.
+            self.review_batch[result["run_id"]] = {
+                k: result[k]
+                for k in (
+                    "plan_id",
+                    "kind",
+                    "purpose",
+                    "valid",
+                    "reason",
+                    "errors",
+                    "capture",
+                    "mean_ms",
+                    "within_run_sd_ms",
+                    "peak_gib",
+                    "device_seconds",
+                    "series_id",
+                    "pair_index",
+                    "arm",
+                )
+                if k in result
+            }
+        return result
+
+    def review_experiments(self, key):
+        """Advisory evidence review. Numerical and speedup verdicts remain in verify.py."""
+        if not self.review_batch:
+            return None
+        series = sorted({r["series_id"] for r in self.review_batch.values() if "series_id" in r})
+        batch = self.review_batch
+        self.review_batch = {}
+        if self.state.get("decisions", key):
+            return None
+        try:
+            self.choose(
+                key,
+                "experiment",
+                batch,
+                comparisons=[self.state.get("comparisons", sid) for sid in series],
+                numerics=self.task["numerics"]["checks"],
+                reference=self.reference,
+            )
+        except (OSError, ValueError) as error:
+            # A missing commentary must not suppress a completed experiment or its verdict.
+            self.note(key, "review_unavailable", run_ids=list(batch), reason=str(error))
+            return None
+        return self.state.get("choices", key)["reason"]
 
     def series(self, control, candidate, label, reserve=0):
         series_id = "s-" + digest([control["plan_id"], candidate["plan_id"], label])[:16]
@@ -120,7 +190,11 @@ class Controller:
             return []
         first = next(iter(plans))
         order = self.choose(
-            "layouts", "screen", {pid: p["layout"] for pid, p in plans.items() if pid != first}
+            "layouts",
+            "screen",
+            {pid: p["layout"] for pid, p in plans.items() if pid != first},
+            trusted_layout=plans[first]["layout"],
+            max_layouts=self.search["max_layouts"],
         )
         good = []
         for pid in [first, *order][: self.search["max_layouts"]]:
@@ -155,7 +229,7 @@ class Controller:
                     self.note("tie", "unresolved_tie", reason="budget")
         return good
 
-    def proposals(self, plan, measured, reserve):
+    def proposals(self, plan, measured, reserve, focus=None):
         pid = plan["plan_id"]
         profile = self.run(plan, "profile", "inspect", reserve=reserve)
         if not profile["valid"]:
@@ -211,6 +285,11 @@ class Controller:
                 by_id,
                 evidence=evidence,
                 allowed_switches=list(switches) if evidence else [],
+                focus=focus,
+                profile_run_id=profile["run_id"],
+                capture=profile["capture"],
+                edits=plan["edits"],
+                recompute=plan["config"]["train"]["model"].get("recompute"),
                 layout=plan["layout"],
                 measurement=measured,
             )
@@ -374,14 +453,26 @@ class Controller:
             if not starts or candidates >= self.search["max_candidates"]:
                 break
             branches = {p["plan_id"]: (p, m) for p, m in starts}
+            review = self.review_experiments(f"review-{depth}")
             order = self.choose(
                 f"branches-{depth}",
                 "attribute",
                 {
-                    pid: dict(layout=p["layout"], ms=m["mean_ms"], peak=m["peak_gib"])
+                    pid: dict(
+                        layout=p["layout"],
+                        ms=m["mean_ms"],
+                        peak=m["peak_gib"],
+                        run_id=m["run_id"],
+                        headroom_gib=m["headroom_gib"],
+                        within_run_sd_ms=m["within_run_sd_ms"],
+                    )
                     for pid, (p, m) in branches.items()
                 },
+                best=best["plan_id"],
+                review=review,
+                feedback=self.state.rows("feedback"),
             )
+            focus = self.state.get("choices", f"branches-{depth}")["reason"]
             queue = {}
             for pid in order:
                 try:
@@ -390,17 +481,39 @@ class Controller:
                     reserve = (
                         2 * self.pair_cost + 2 if queue else (self.pair_cost if best != base else 1)
                     )
-                    for p, pred in self.proposals(*branches[pid], reserve=reserve):
+                    for p, pred in self.proposals(*branches[pid], reserve=reserve, focus=focus):
                         queue[p["plan_id"]] = (p, pred)
                 except BudgetExhausted:
                     break
             ranked = sorted(queue, key=lambda pid: -queue[pid][1]["priority"])
+            parents = {}
+            for pid in sorted({p["parent_plan_id"] for p, _ in queue.values()}):
+                parent, measurement = branches[pid]
+                diagnosis = self.state.get("choices", "diagnose-" + pid)
+                parents[pid] = dict(
+                    edits=parent["edits"],
+                    run_id=measurement["run_id"],
+                    mean_ms=measurement["mean_ms"],
+                    headroom_gib=measurement["headroom_gib"],
+                    diagnosis=diagnosis["reason"] if diagnosis else None,
+                )
             order = self.choose(
                 f"queue-{depth}",
                 "design",
                 {
-                    pid: dict(prediction=queue[pid][1], edits=queue[pid][0]["edits"])
+                    pid: dict(
+                        prediction=queue[pid][1],
+                        edits=queue[pid][0]["edits"],
+                        parent_plan_id=queue[pid][0]["parent_plan_id"],
+                        layout=queue[pid][0]["layout"],
+                        opportunities=queue[pid][0]["opportunities"],
+                    )
                     for pid in ranked
+                },
+                parents=parents,
+                opportunities={
+                    oid: self.state.get("opportunities", oid)
+                    for oid in sorted({o for p, _ in queue.values() for o in p["opportunities"]})
                 },
                 feedback=self.state.rows("feedback"),
             )
@@ -431,6 +544,7 @@ class Controller:
         return best
 
     def finish(self, plan, outcome):
+        self.review_experiments("review-final")
         pid = plan["plan_id"] if plan else None
         self.state.commit(
             [

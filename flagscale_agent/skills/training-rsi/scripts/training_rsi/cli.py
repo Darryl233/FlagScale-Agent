@@ -44,7 +44,7 @@ def reproduce(folder, root):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="python -m flagscale_agent.tools.training_rsi")
+    parser = argparse.ArgumentParser(prog="python scripts/run.py")
     cmds = parser.add_subparsers(dest="command", required=True)
     for name in ("run", "resume", "status", "export", "reproduce"):
         p = cmds.add_parser(name)
