@@ -163,6 +163,8 @@ class Stub(OpenAIProvider):
             ("shell", {"command": "cat ../history"}),
             ("read_file", {"path": "source/layer"}),
             ("edit_file", {"path": "draft/layer", "old_string": "1", "new_string": "2"}),
+            ("read_file", {"path": "references/experiments.md"}),
+            ("read_file", {"path": "references/h100.md"}),
         ])
         self.step = 0
     def chat_stream(self, messages, tools, **kwargs):
@@ -175,6 +177,13 @@ class Stub(OpenAIProvider):
             assert "x = 1" in str(messages[-1])
         if self.step == 5:
             assert "x = 3" in str(messages[-1])
+        if self.step == 6:
+            assert "ERROR:" in str(messages[-1])
+        if self.step == 7:
+            assert messages[-1]["role"] == "tool"
+            assert "从 Mac 执行 H100 实验" in messages[-1]["content"]
+        else:
+            assert "从 Mac 执行 H100 实验" not in str(messages)
         call = next(self.calls, None)
         self.step += 1
         if call:
@@ -210,7 +219,11 @@ worker_main(Stub())
     assert not (previous / "sessions").exists()
     assert (root / "agents/subagents" / result["contract_id"] / "worker.log").exists()
     assert result["dispatch_id"]
-    for rel in ("system_prompts/common.md", "system_prompts/design.md", "references/decisions.md"):
+    assert set(result["prompt_versions"]) == {
+        "system_prompts/common.md",
+        "system_prompts/design.md",
+    }
+    for rel in result["prompt_versions"]:
         assert (
             result["prompt_versions"][rel] == sha256((agent.SKILL / rel).read_bytes()).hexdigest()
         )

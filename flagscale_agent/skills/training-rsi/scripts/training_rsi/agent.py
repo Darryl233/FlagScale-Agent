@@ -18,6 +18,11 @@ from .task import require
 SKILL = Path(__file__).resolve().parents[2]
 WORKER = SKILL / "scripts/worker.py"
 ROLES = ("coordinator", "attribution", "design", "experiment")
+TASK_GUIDES = {
+    "h100_ssh": "references/h100.md",
+    "ascend_pair": "references/experiments.md",
+    "replay": "references/experiments.md",
+}
 
 
 def model_config(mode):
@@ -32,15 +37,20 @@ def model_config(mode):
     return cfg
 
 
-def prompt_versions(role):
+def system_files(role):
     require(role in ROLES, "unknown TrainingRSI role")
-    paths = (
-        "SKILL.md",
-        "references/decisions.md",
-        "system_prompts/common.md",
-        f"system_prompts/{role}.md",
-    )
-    return {name: sha256((SKILL / name).read_bytes()).hexdigest() for name in paths}
+    return ("system_prompts/common.md", f"system_prompts/{role}.md")
+
+
+def prompt_versions(role):
+    return {name: sha256((SKILL / name).read_bytes()).hexdigest() for name in system_files(role)}
+
+
+def task_guide(view):
+    """Offer only the current backend's guide. Read its contents on tool use."""
+    backend = view.get("backend") or view.get("cluster", {}).get("backend")
+    name = TASK_GUIDES.get(backend)
+    return {name: SKILL / name} if name else {}
 
 
 def evidence(view, root):
@@ -61,20 +71,14 @@ def fingerprint(view, root, versions):
 
 
 def messages(view):
-    role = view["role"]
-    require(role in ROLES, "unknown TrainingRSI role")
-    prompts = SKILL / "system_prompts"
     system = "\n\n".join(
-        (prompts / f"{name}.md").read_text(encoding="utf-8").strip() for name in ("common", role)
+        (SKILL / name).read_text(encoding="utf-8").strip() for name in system_files(view["role"])
     )
-    guide = (SKILL / "references/decisions.md").read_text(encoding="utf-8")
-    intro, *sections = guide.split("\n## ")
-    guides = dict(section.split("\n", 1) for section in sections)
-    require(set(guides) == set(ROLES), "incomplete skill decision guide")
-    if "files" in view:
-        view = dict(view, files={key: key for key in view["files"]})
-    request = f"{intro}\n## {role}\n{guides[role]}\n本轮只读快照\n{encode(view)}"
-    return [{"role": "system", "content": system}, {"role": "user", "content": request}]
+    guides = task_guide(view)
+    if "files" in view or guides:
+        keys = [*view.get("files", {}), *guides]
+        view = dict(view, files={key: key for key in keys})
+    return [{"role": "system", "content": system}, {"role": "user", "content": encode(view)}]
 
 
 def role_registry(manager, files, drafts):
@@ -197,6 +201,7 @@ def _turn(view, cfg, directory, provider, root):
     system, request = messages(view)
     manager = SkillManager([])
     files = evidence(view, root)
+    files.update(task_guide(view))
     drafts = {}
     if view["role"] == "design":
         for module in view.get("editable_modules", []):

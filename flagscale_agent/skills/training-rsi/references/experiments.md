@@ -1,10 +1,10 @@
-# TrainingRSI 训练优化
+# TrainingRSI 实验命令与任务参数
 
-`run` 从训练任务生成布局，选择数值参考和初始性能基线。主 Agent 依据各起点的证据决定调查、设计、试跑或复测的顺序和范围，也可提前收尾。任务根目录保留 SQLite 记录、每个版本的配置以及每次运行的回执。
+本文说明本地回归、昇腾双机部署与通用配置。Mac 通过 SSH 启动 H100 训练的环境、参数与验收口径见 [H100 实验指南](h100.md)。
 
 ## 本地验证
 
-在 Skill 根目录用安装了 PyYAML 的 Python 执行。下面的路径通过 `mktemp` 创建，每次都能从空目录开始。显式选择 --offline 才使用合成回归流程，无需模型服务、训练设备或外部知识。
+在 Skill 根目录用安装了 PyYAML 的 Python 执行。`--offline` 仅用于 `replay` 后端的合成回归，无需模型服务、训练设备或外部知识。
 
 ```bash
 root=$(mktemp -d)
@@ -21,12 +21,16 @@ cat "$root/delivery/comparison/summary.md"
 | 想核对的内容 | 文件 |
 |---|---|
 | 运行条件、参考、基线、最终选择 | `search/task.json`、`delivery/history/refs.jsonl` |
-| 每次派单、优化点和方案的来历 | `delivery/history/{turns,choices,job_results,decisions,opportunities,plans,orders}.jsonl`，有记录才生成对应文件 |
-| 预测、验证与波动 | `delivery/history/{predictions,feedback,experiments,comparisons}.jsonl`、`delivery/comparison/metrics.json` |
-| 原始训练回执及大轨迹 | `search/runs/<run_id>/`，导出包保留回执、运行参数和采集摘要，大轨迹留在采集节点 |
+| 决策与版本记录 | `delivery/history/{turns,choices,job_results,decisions,opportunities,plans,orders}.jsonl`，有记录才生成对应文件 |
+| 预测、验证与波动 | `delivery/history/{predictions,feedback,reviews,experiments,comparisons}.jsonl`、`delivery/comparison/metrics.json` |
+| 原始训练回执及大轨迹 | `search/runs/<run_id>/`，导出包的 `delivery/history/runs/<run_id>/` 保留回执、运行参数和采集摘要，大轨迹留在采集节点 |
 | 复跑所需的输入 | `delivery/reproduce/` 下的任务快照、配置、方案、数值参考、摘要和可选补丁 |
 
-退出码 0 表示命令完成，1 表示未建立可交付结果，2 表示输入、环境或待恢复作业需要处理。若候选未通过，且基线能独立复跑，返回 `baseline_only`。同一任务只有一个控制器可写。恢复时先按 ID 查已提交的作业，已提交但未收到终态回执的运行会阻止重复启动。检查对应的 `handle.json` 和 `supervisor.log`，待回执落盘再恢复。若监督进程也已丢失，需要先核实两端作业终态，程序不会自动重提状态不明的作业。
+## 启动与恢复
+
+真实训练默认使用 FlagScale-Agent 已配置的模型服务。可在 `run` 时指定 `--agent openai` 或 `--agent anthropic`。`resume` 沿用原模式。模型服务中断时保留任务根目录，服务恢复后用 `python scripts/run.py resume <任务根目录>` 继续。
+
+任务根目录保存 SQLite 记录、版本配置和每次运行的回执。同一目录只允许一个控制器写入。退出码 0 表示命令完成，1 表示结果为 `blocked*`，2 表示输入、环境或待恢复作业需要处理。`baseline_only` 表示只有基线通过交付验证。
 
 ## 昇腾双机
 
@@ -37,19 +41,27 @@ python scripts/run.py run examples/ascend_pair.yaml --root /root/experiments/tra
 ```
 
 - `model.spec`、`data.spec`、`update.spec` 和 `cluster.inventory` 可引用相对任务文件的 YAML。训练模板默认取启动器旁的 `baseline/train.yaml`，也可用 `cluster.template` 指定。模型和优化器约束合入 `train.model`，数据参数合入 `train.data`。模板、补丁和入口均为受信任的本地训练代码，只对可信任务执行。
-- 主 Agent 可以构造模板示例以外的布局。初始示例从模板派生，也可指定 `search.layouts`，每项用 `tp/pp/cp/ep/etp/mbs`，省略轴为 1。第一个合法布局承担数值参考。每个实验单独建目录，核对两端入口文件、摘要、实际导入模块、并行参数、有效样本、逐卡峰值及预热后的完整更新窗口。
+- 布局示例从模板派生，也可指定 `search.layouts`，每项用 `tp/pp/cp/ep/etp/mbs`，省略轴为 1。每个实验单独建目录，核对两端入口文件、摘要、实际导入模块、并行参数、有效样本、逐卡峰值及预热后的完整更新窗口。
 - 对使用单进程 map-style DataLoader 的任务，观察器按 DP 和微批还原全局样本索引。其他数据管线由训练校验器逐步提供 `sample_id`。非等长 mock 数据还需在 `validation.json` 的每条更新提供有效 `tokens`。不同分片的初始化参数无法直接比对时，校验器需提供统一的 `initial_id`。续训需提供 `checkpoint`、`digest` 和以样本计的 `data_cursor`，并由校验器返回 `checkpoint_digest`。
-- `profile_ranks` 只限定采集范围。取证仍占用全部设备。Skill 读取各 `traces/rank-<rank>/` 下的 `capture.json` 和单份 `kernel_details.csv`，按设备和训练步分别汇总热点与时间区间并集。缺少步号的行标记为 `unassigned`。只采集到热点时不推断完整的跨卡依赖。若目标入口提供 `profile/evidence.json`，按离线样例中的 `trace` 结构提供带出处的事件与改法。否则全量重算配置会提出选择性重算对照。需给出 `search.selective_extra_gib` 的逐卡额外激活上界，可用每卡通用的标量或与设备数等长的数组。未知时暂缓方案并记录缺失的证据。上界应来自该布局的证据。
-- 证据中的 `measurement_request` 可指定 `global_ranks`、`skip_steps`、`steps` 和 `reason`。主 Agent 决定是否补采、何时停止和是否改查其他起点。每次补采独立保存证据。试跑的整步预测误差和逐卡峰值差异会返回主 Agent，供后续派单参考。
-- `budget.max_runs` 限制提交次数。`wall_minutes` 与 `device_hours` 用于派单前估算，受 `search.estimate_s` 和实际运行时长偏差影响。启动器使用 `search.timeout_s` 作为单次训练超时。卡时按训练工作目录出现后到收集结束的区间估计。复测的最小配对差值须大于两组各自的极差和 `min_delta_ms`，才记为稳定收益。
+- `search.profile_ranks` 只限定采集范围，采集时仍占用全部设备。Skill 读取各 `traces/rank-<rank>/` 下的 `capture.json` 和单份 `kernel_details.csv`，按设备和训练步分别汇总热点与时间区间并集。缺少步号的行标记为 `unassigned`。可选的 `profile/evidence.json` 使用离线样例中的 `trace` 结构。
+- `search.selective_extra_gib` 是选择性重算的逐卡额外激活上界，接受所有卡共用的标量或与设备数等长的数组。`search.switch_extra_gib` 按 `overlap_grad_reduce`、`overlap_param_gather` 和 `tp_comm_overlap` 分别提供逐卡上界数组。单位均为 GiB。
+- 启动器使用 `search.timeout_s` 作为单次训练超时，默认 1800 秒。卡时按训练工作目录出现后到收集结束的区间估计。
 
-## 模型与知识接入
+恢复时按运行 ID 查询已提交的作业。若未收到终态回执，检查对应的 `handle.json` 和 `supervisor.log`，待回执落盘再恢复。若监督进程也已丢失，需要先核实两端作业终态。程序不会自动重提状态不明的作业。
 
-真实搜索默认使用配置中的模型。也可指定 `--agent openai` 或 `--agent anthropic`。恢复时沿用原模式。模型不可用时保留现场。恢复模型服务后执行 `resume`，重试未完成的决策。已确认的工作单按原编号续跑。主 Agent 重新派发 trial 会创建新实验，计入预算。主 Agent 根据实测自主选择动作，控制器把每轮简报、决策、工作单结果和后续证据写入 briefs、choices、job_results 和 turns。每次派发使用独立的 ReAct 会话，可多次查看证据、搜索指定文件、加载已有 Skill。上一轮的事实和决定通过共享状态交接。
+## 通用测量与预算参数
 
-`search.max_decisions` 限制主 Agent 的决策次数，默认 64。达到上限时尝试交付已验证结果。`max_depth` 默认 4。开关的逐卡显存上界在 `search.switch_extra_gib` 中按 overlap_grad_reduce、overlap_param_gather、tp_comm_overlap 提供。缺少容量证据的候选不提交。
+| YAML 字段 | 单位与约束 |
+|---|---|
+| `measurement.warmup_updates`、`timed_updates` | 正式窗口的预热步数与计时步数，合计至少 3 步。计时至少 1 步 |
+| `measurement.screen` | 同名的两个步数字段，预热至少 1 步，计时至少 2 步，总步数不超过正式窗口。省略时沿用正式窗口。H100 必填 |
+| `measurement.pairs`、`min_delta_ms` | 交替配对次数至少 2。最小配对节省时间须同时大于两组各自的极差和 `min_delta_ms`（默认 0 毫秒） |
+| `budget.max_runs`、`wall_minutes`、`device_hours` | 提交次数、总分钟数和设备小时数。后两项在提交前按 `search.estimate_s` 估算，默认取单次超时秒数 |
+| `search.max_decisions`、`max_depth` | 决策次数上限默认 64，版本深度上限默认 4 |
 
-如需研究源码，在 `search.sources` 指定只读模块。只有明确允许模型改写和运行的模块才放进 `editable_modules`。两者均按任务文件相对路径冻结源码。模型仅能编辑私有副本，补丁通过语法、源文件摘要及显存检查后可被安排在训练环境执行。这不是代码沙箱，运行模型生成的 Python 代码应使用隔离的受信训练环境。未声明可编辑模块时不生成新代码补丁。
+## 源码与外部知识接入
+
+`search.sources` 配置只读模块。`search.editable_modules` 仅列出允许改写和执行的模块，并提供逐卡显存开销上界。两者均按任务文件相对路径冻结源码，下例按两张卡列出 `extra_gib`。补丁在私有副本中生成，经过语法、源文件摘要和显存检查。执行生成的 Python 代码仍需隔离的受信训练环境。
 
 ```yaml
 search:
@@ -61,7 +73,7 @@ search:
 
 外部知识模块可通过 Python 传入 `Controller(state, reader=lookup)`。同步接口 `lookup(query)` 接收阶段、模型、集群及本轮调查范围，返回包含 `id`、`version` 和 `suggestion` 的记录。调用超时由读取方控制，异常或空结果不阻塞搜索。当前只读接入，知识生成和回写留给外部模块。
 
-## 扩展候选
+## 预声明补丁
 
 可在 `search.patches` 下声明受控的 Python 叶模块改动。下例是格式说明，文件和匹配文本需换成实际任务内容。
 
@@ -78,6 +90,6 @@ search:
           after: "y = x"  # 仅在已核实没有别名写入时适用
 ```
 
-源文本必须唯一匹配。程序在运行目录生成候选模块，验证实际加载的基础源码摘要，再记录各 rank 的补丁摘要。原始 checkout 保持不变。优化点可用 `requires` 和 `conflicts` 声明依赖和互斥，设计 Worker 依据观测决定如何组合，程序独立核对依赖、冲突和逐卡容量。微基准函数 `microbench.probe` 接受真实输入工厂、同步和数值比较回调，局部耗时单独记录。当前没有自动编译任意原生 kernel 的流程。
+源文本必须唯一匹配。程序在运行目录生成候选模块，验证实际加载的基础源码摘要，再记录各 rank 的补丁摘要。原始 checkout 保持不变。微基准函数 `microbench.probe` 接受真实输入工厂、同步和数值比较回调，局部耗时单独记录。当前没有自动编译任意原生 kernel 的流程。
 
 在仓库根目录运行 `python -m pytest -q tests/training_rsi` 可验证离线搜索、合约派发、模拟双机回执和异常恢复。

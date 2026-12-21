@@ -17,3 +17,13 @@
 显存受限时定位故障卡、分配阶段、峰值时段和同时存活的底层存储。视图共享存储，释放引用不一定释放空间。其他卡的余量、其他时段的释放都无法解除当前峰值。区分真实活跃量、保留池、碎片和瞬时工作区。
 
 分布式、模型、kernel 指证据所在层级。显存、调度、计算指希望改变的机制。证据足以支持试改时可以停在当前层。一个可信机会应能说明受影响的具体位置、因果假设、成立条件、可能的反例、连带开销及能区分解释的最小观测。通信已经完全被覆盖、消费者立即依赖结果或并发资源饱和时，增加重叠可能无益。
+
+### 交付可追溯的优化点
+
+针对 `assignment.plan_id` 和 `assignment.run_id`，返回 `points` 数组。每个优化点用唯一的 `name` 命名，分别写出 `observation`、`hypothesis` 和 `conditions`。在 `reason` 中说明哪些反例会推翻判断。
+
+- `source` 使用本次 `evidence` 中的事件键。仅当结论针对整次运行时使用工作单中的 `run_id`。
+- `level` 取 `distributed`、`model` 或 `kernel`。`type` 取 `memory`、`schedule` 或 `compute`。
+- 可用 `requires` 和 `conflicts` 数组引用同一起点其他机会的名称。
+
+证据不足时允许返回空数组。需要补测时附 `measurement_request`，写明 `global_ranks`、`skip_steps`、`steps` 和 `reason`，说明哪一项观测能区分现有解释。采样范围限于 `measurement.screen` 的预热后窗口，没有短窗口时使用 `measurement`。

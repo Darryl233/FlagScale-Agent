@@ -16,20 +16,62 @@ def test_skill_loads_and_role_isolation():
     manager = SkillManager([str(agent.SKILL.parent)])
     assert '<skill name="training-rsi">' in manager.load("training-rsi")
     systems = []
+    common = (agent.SKILL / "system_prompts/common.md").read_text().strip()
     for role in agent.ROLES:
         view = dict(role=role, knowledge="sample-only-untrusted-text")
         system, task = agent.messages(view)
         assert system["role"] == "system" and task["role"] == "user"
         assert view["knowledge"] not in system["content"]
-        assert json.loads(task["content"].split("\n")[-1]) == view
-        assert "## " + role + "\n" in task["content"]
-        assert "scripts/" not in system["content"]
-        assert "TASK_COMPLETE" not in system["content"]
+        assert json.loads(task["content"]) == view
+        prompt = (agent.SKILL / "system_prompts" / f"{role}.md").read_text().strip()
+        assert system["content"] == common + "\n\n" + prompt
+        assert system["content"].count("[TASK_COMPLETE]") == 1
+        assert set(agent.prompt_versions(role)) == {
+            "system_prompts/common.md",
+            f"system_prompts/{role}.md",
+        }
         assert agent.messages(dict(view, knowledge="other"))[0] == system
         systems.append(system["content"])
     assert len(set(systems)) == 4
     with pytest.raises(ValueError, match="unknown"):
         agent.messages(dict(role="../../SKILL"))
+
+
+@pytest.mark.parametrize(
+    "backend,guide",
+    [
+        ("h100_ssh", "references/h100.md"),
+        ("ascend_pair", "references/experiments.md"),
+        ("replay", "references/experiments.md"),
+    ],
+)
+def test_platform_guide_loaded_only_on_request(tmp_path, monkeypatch, backend, guide):
+    # Neither composing a request nor versioning its prompt may open a guide.
+    prompts = tmp_path / "system_prompts"
+    prompts.mkdir()
+    (prompts / "common.md").write_text("common")
+    (prompts / "coordinator.md").write_text("only coordinator")
+    monkeypatch.setattr(agent, "SKILL", tmp_path)
+    view = dict(role="coordinator", backend=backend, assignment={"goal": "search"})
+    before = agent.prompt_versions("coordinator")
+    system, task = agent.messages(view)
+    assert system["content"] == "common\n\nonly coordinator"
+    assert json.loads(task["content"]) == dict(view, files={guide: guide})
+    (tmp_path / "references").mkdir()
+    for name in set(agent.TASK_GUIDES.values()):
+        (tmp_path / name).write_text(f"optional data for {name}")
+    assert agent.prompt_versions("coordinator") == before
+    assert agent.messages(view) == [system, task]
+    tools = agent.role_registry(SkillManager([]), agent.task_guide(view), {})
+    for name in set(agent.TASK_GUIDES.values()):
+        result = tools.execute("read_file", path=name)
+        if name == guide:
+            assert f"optional data for {name}" in result
+        else:
+            assert result.startswith("ERROR")
+    assert tools.execute("read_file", path="references/../system_prompts/common.md").startswith(
+        "ERROR"
+    )
 
 
 def test_dispatch(tmp_path, monkeypatch):
@@ -47,7 +89,9 @@ class Stub(OpenAIProvider):
     def chat_stream(self, messages, tools, **kwargs):
         self.n+=1
         assert "read_file" in {t["function"]["name"] for t in tools}
-        assert messages[0]["role"]=="system" and "TASK_COMPLETE" not in messages[0]["content"]
+        assert messages[0]["role"]=="system" and "[TASK_COMPLETE]" in messages[0]["content"]
+        view=json.loads(messages[1]["content"])
+        assert view["role"] in ("coordinator","experiment")
         if self.n==1:
             yield dict(type="tool_start", id="call1", name="read_file")
             yield dict(type="tool_delta",id="call1",arguments_delta='{"path":"fact"}')
