@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from ..state import digest
+from ..verify import measurement_for
 
 
 def run(task, plan, order, work):
     layout = plan["layout"]
-    m = task["measurement"]
+    m = measurement_for(task, order)
     rows = task["replay"]["cases"]
     case = next(
         (
@@ -46,7 +47,7 @@ def run(task, plan, order, work):
         )
     samples = case["step_ms"]
     value = samples[order.get("pair_index", 0) % len(samples)]
-    count = 3 if kind == "smoke" else m["warmup_updates"] + m["timed_updates"]
+    count = m["warmup_updates"] + m["timed_updates"]
     gbs = task["update"]["global_batch_size"]
     updates = []
     for i in range(count):

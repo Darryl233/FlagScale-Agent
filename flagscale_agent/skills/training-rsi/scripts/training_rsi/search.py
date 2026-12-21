@@ -22,6 +22,7 @@ class AgentSearch:
         self.state = controller.state
         self.task = controller.task
         self.search = controller.search
+        self.h100 = self.task["cluster"]["backend"] == "h100_ssh"
         self.candidates = []
         for raw in layouts.initial_layouts(self.task):
             try:
@@ -123,6 +124,7 @@ class AgentSearch:
         view = dict(
             id=key,
             role=role,
+            backend=self.task["cluster"]["backend"],
             assignment=job,
             model=select(
                 model,
@@ -175,6 +177,7 @@ class AgentSearch:
                     "kind",
                     "valid",
                     "reason",
+                    "diagnostics",
                     "mean_ms",
                     "within_run_sd_ms",
                     "headroom_gib",
@@ -200,13 +203,29 @@ class AgentSearch:
             ],
             knowledge=hints.lookup(self.executor.reader, self.task, role, assignment=job),
         )
-        if not self.baseline:
+        if self.h100:
+            facts = state.get("facts", "cluster")
+            view["model"] = dict(self.task["model"])
+            view["update"] = dict(self.task["update"])
+            view["initial_state"] = dict(self.task["initial_state"])
+            view["input_id"] = digest(facts["inventory"])
+            view["cluster"].update(select(facts, "nodes", "topology", "capabilities"))
+            view["execution_options"] = sorted(
+                layouts.SWITCHES
+                | layouts.ENV.keys()
+                | {"recompute", "moe_token_dispatcher_type", "attention_backend"}
+            )
+            view["formal_reference"] = state.get("refs", "formal_reference")
+            view["feedback_to_review"] = state.rows("reviews")[-12:]
+        elif not self.baseline:
             view["layout_examples"] = [
                 select(layout, *layouts.FIELDS, "mbs") for layout in self.candidates[:16]
             ]
         if pid := job.get("plan_id"):
             plan = self.plan(pid)
-            view["recompute"] = plan["config"]["train"]["model"].get("recompute")
+            view["recompute"] = (
+                plan["edits"] if self.h100 else plan["config"]["train"]["model"]
+            ).get("recompute")
             if role == "design":
                 view["prior_evidence"] = [
                     dict(run_id=r["run_id"], suggestions=r["trace"].get("opportunities", []))
@@ -239,6 +258,8 @@ class AgentSearch:
         return answers
 
     def screen(self, requested):
+        if self.h100:
+            return self.screen_h100(requested)
         require(not self.baseline, "baseline already frozen")
         require(isinstance(requested, list) and requested, "provide at least one layout")
         require(self.candidates, "missing trusted reference layout")
@@ -268,6 +289,62 @@ class AgentSearch:
                 self.executor.reference = self.state.put("refs", "reference", result["run_id"])
         return dict(screened=results)
 
+    def screen_h100(self, requested):
+        """The coordinator supplies the partitions, including the trusted short run."""
+        require(isinstance(requested, list) and requested, "provide proposed layouts")
+        existing = {p["plan_id"] for p in self.state.rows("plans") if not p["parent_plan_id"]}
+        results = []
+        for spec in requested:
+            try:
+                require(isinstance(spec, dict), "expected a layout object")
+                raw = dict(spec)
+                edits = raw.pop("edits", {})
+                require(
+                    isinstance(edits, dict) and "patch" not in edits,
+                    "screen requires an unpatched entry",
+                )
+                require(set(layouts.FIELDS) | {"mbs"} <= raw.keys(), "specify all axes and mbs")
+                layout = layouts.check_layout(self.task, raw)
+                plan = layouts.make_plan(self.task, layout, edits)
+                require(
+                    len(existing | {plan["plan_id"]}) <= self.search["max_layouts"], "layout limit"
+                )
+            except (ValueError, TypeError, KeyError) as error:
+                results.append(dict(rejected=str(error), proposed=spec))
+                continue
+            self.executor.freeze(plan)
+            existing.add(plan["plan_id"])
+            smoke = self.executor.run(plan, "smoke", "screen-smoke", reserve=2)
+            if not smoke["valid"]:
+                results.append(smoke["run_id"])
+                continue
+            if not self.executor.reference:
+                ref = self.executor.run(plan, "screen_reference", "trusted-screen", reserve=2)
+                if not ref["valid"]:
+                    results.append(ref["run_id"])
+                    continue
+                self.executor.reference = self.state.put("refs", "reference", ref["run_id"])
+            result = self.executor.run(plan, "screen", "initial", reserve=1)
+            results.append(result["run_id"])
+        return dict(screened=results)
+
+    def diverse_screen(self):
+        attempted = {
+            r["plan_id"]
+            for r in self.state.rows("experiments")
+            if r["kind"] in ("smoke", "screen", "screen_reference")
+        }
+        return (
+            len(
+                {
+                    digest(self.plan(pid)["layout"])
+                    for pid in attempted
+                    if not self.plan(pid)["parent_plan_id"]
+                }
+            )
+            >= 2
+        )
+
     def lock_baseline(self):
         if self.baseline:
             return self.baseline
@@ -276,6 +353,10 @@ class AgentSearch:
             key=lambda r: r["mean_ms"],
         )
         require(rows, "no valid screen measurements")
+        if self.h100:
+            require(
+                self.diverse_screen(), "try different work partitions before selecting a baseline"
+            )
         first = rows[0]
         if len(rows) > 1:
             second = rows[1]
@@ -375,8 +456,17 @@ class AgentSearch:
             self.state.put("generated_patches", name, dict(name=name, patch=patch))
             self.search.setdefault("patches", {})[name] = patch
             edits["patch"] = name
-        require(edits, "empty design")
-        child = layouts.make_plan(self.task, parent["layout"], edits, parent, ids)
+        layout = parent["layout"]
+        if "layout" in answer:
+            require(self.h100, "layout changes unsupported on this backend")
+            require(
+                isinstance(answer["layout"], dict)
+                and set(answer["layout"]) == set(layouts.FIELDS) | {"mbs"},
+                "specify all axes and mbs",
+            )
+            layout = layouts.check_layout(self.task, answer["layout"])
+        require(edits or layout != parent["layout"], "empty design")
+        child = layouts.make_plan(self.task, layout, edits, parent, ids)
         child["depth"] = depth
         pid = child["plan_id"]
         if self.state.get("plans", pid):
@@ -400,6 +490,8 @@ class AgentSearch:
         costs = []
         for key, value in edits.items():
             require(parent["edits"].get(key) != value, "unchanged edit")
+            if self.h100:
+                continue
             matching = [s for s in trace.get("opportunities", []) if s.get("edits") == {key: value}]
             if matching:
                 costs.append(matching[0])
@@ -410,7 +502,12 @@ class AgentSearch:
             else:
                 require(value is True, "missing cost for disabling a switch")
                 costs.append(dict(extra_gib=self.search.get("switch_extra_gib", {}).get(key)))
-        pred = design.predict(self.task, measured[-1], trace, costs)
+        if self.h100:
+            # Preserve the model's claim separately from the measured cost. Never
+            # count a speculative memory reduction on top of an observed peak.
+            pred = design.estimate_candidate(self.task, measured[-1], answer)
+        else:
+            pred = design.predict(self.task, measured[-1], trace, costs)
         prediction = dict(
             pred,
             plan_id=pid,
@@ -456,10 +553,19 @@ class AgentSearch:
                 valid=run["valid"],
                 request=run.get("trace", {}).get("measurement_request"),
             )
-        require(plan["parent_plan_id"], "candidate required")
+        # A newly screened branch already has an independent, unprofiled trial.
+        # Let the coordinator challenge the incumbent without inventing an edit.
+        branch = (
+            self.h100
+            and not plan["parent_plan_id"]
+            and pid != self.baseline
+            and operation == "retest"
+            and self.measurements(pid, "screen")
+        )
+        require(branch or plan["parent_plan_id"], "candidate required")
         base = self.plan(self.baseline)
         incumbent = self.plan(self.leader)
-        parent = self.plan(plan["parent_plan_id"])
+        parent = base if branch else self.plan(plan["parent_plan_id"])
         controls = {p["plan_id"]: p for p in (base, incumbent, parent)}
         if operation == "trial":
             pred = self.state.get("predictions", pid)
@@ -469,7 +575,7 @@ class AgentSearch:
             )
             return dict(trial=trial and trial["run_id"])
         require(
-            operation == "retest" and self.measurements(pid, "trial"),
+            operation == "retest" and (branch or self.measurements(pid, "trial")),
             "valid trial required for retest",
         )
         if self.state.get("promotions", key):
@@ -525,7 +631,15 @@ class AgentSearch:
 
     def finish(self):
         if not self.baseline:
-            if not self.executor.reference:
+            if not self.executor.reference or (
+                self.h100
+                and (
+                    not self.diverse_screen()
+                    or not any(
+                        r["valid"] and r["kind"] == "screen" for r in self.state.rows("experiments")
+                    )
+                )
+            ):
                 return self.executor.finish(None, "blocked_no_baseline")
             self.lock_baseline()
         return self.executor.deliver(self.plan(self.baseline), self.plan(self.leader))

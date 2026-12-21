@@ -19,6 +19,15 @@ from .state import State, digest, encode, read
 from .task import load_task, require
 
 
+def drive(controller):
+    if controller.worker.backend == "h100_ssh":
+        from .isolation import isolated
+
+        with isolated(controller.state.root):
+            return controller.drive()
+    return controller.drive()
+
+
 def reproduce(folder, root):
     plan = read(folder / "manifest.json")
     task = read(folder / "task.json")
@@ -32,6 +41,7 @@ def reproduce(folder, root):
     require(
         yaml.safe_load((folder / "train.yaml").read_text()) == plan["config"], "train.yaml drift"
     )
+    fresh_root(task, root)
     with closing(State(root, task)) as state:
         controller = Controller(state)
         with state.writer():
@@ -40,12 +50,25 @@ def reproduce(folder, root):
             state.put("references", controller.reference, reference)
             controller.freeze(plan)
             state.put("refs", "independent", plan["plan_id"])
-        return controller.drive()
+        return drive(controller)
+
+
+def fresh_root(task, root):
+    if task["cluster"]["backend"] == "h100_ssh":
+        require(
+            not root.exists() or (root.is_dir() and not any(root.iterdir())),
+            "cold start needs an empty experiment directory; use resume for a previous order",
+        )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python scripts/run.py")
     cmds = parser.add_subparsers(dest="command", required=True)
+    probe = cmds.add_parser(
+        "preflight", help="inspect H100 allocation and input identity without training"
+    )
+    probe.add_argument("source", type=Path)
+    probe.add_argument("--root", type=Path, required=True)
     for name in ("run", "resume", "status", "export", "reproduce"):
         p = cmds.add_parser(name)
         if name in ("run", "reproduce"):
@@ -67,10 +90,26 @@ def main(argv=None):
             )
     args = parser.parse_args(argv)
     try:
-        if args.command == "reproduce":
+        if args.command == "preflight":
+            from .adapters import h100_ssh
+
+            task = load_task(args.source)
+            require(task["cluster"]["backend"] == "h100_ssh", "preflight requires h100_ssh")
+            fresh_root(task, args.root)
+            facts = h100_ssh.discover(task, args.root)
+            result = dict(
+                nodes=facts["nodes"],
+                device_count=len(facts["devices"]),
+                sources=len(facts["inventory"]["sources"]),
+                input_id=digest(facts["inventory"]),
+                submitted=False,
+            )
+        elif args.command == "reproduce":
             result = reproduce(args.source, args.root)
         else:
             task = load_task(args.source) if args.command == "run" else None
+            if task:
+                fresh_root(task, args.root)
             if task and args.offline:
                 require(task["cluster"]["backend"] == "replay", "--offline requires replay data")
             with closing(State(args.root, task)) as state:
@@ -85,7 +124,7 @@ def main(argv=None):
                     require(
                         not saved or saved == mode, "resume must use the original decision mode"
                     )
-                    result = Controller(state, mode=mode).drive()
+                    result = drive(Controller(state, mode=mode))
         print(encode(result))
         return (
             1
@@ -102,6 +141,7 @@ def main(argv=None):
         yaml.YAMLError,
         Pending,
         BudgetExhausted,
+        RuntimeError,
         subprocess.SubprocessError,
     ) as exc:
         print(f"TrainingRSI: {exc}", file=sys.stderr)

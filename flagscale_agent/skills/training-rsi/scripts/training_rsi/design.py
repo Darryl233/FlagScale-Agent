@@ -8,6 +8,7 @@ from itertools import combinations
 
 from .state import digest
 from .task import number, require
+from .verify import measurement_for
 
 
 def replay(events, removed=()):
@@ -71,7 +72,7 @@ def capture_scope(task, request):
         and all(type(r) is int and 0 <= r < world for r in ranks),
         "invalid measurement request",
     )
-    window = task["measurement"]
+    window = measurement_for(task, "profile")
     start = number(
         request["skip_steps"], "skip_steps", integer=True, minimum=window["warmup_updates"]
     )
@@ -92,6 +93,33 @@ def event_index(trace):
                 key = f"rank-{profile['rank']}/step-{step['step']}/op-{i}"
                 evidence[key] = {"name": op["name"], "ms": op["sum_ms"], "calls": op["calls"]}
     return evidence
+
+
+def estimate_candidate(task, measured, answer):
+    """Check the design worker's simultaneous per-rank bounds against measured capacity."""
+    estimate = answer.get("estimate", {})
+    require(isinstance(estimate, dict), "invalid estimate")
+    peak = estimate.get("peak_gib")
+    capacity = measured["capacity_gib"]
+    if not isinstance(peak, list) or len(peak) != len(capacity):
+        return dict(memory="unknown", request="estimate.peak_gib for every rank")
+    peak = [number(v, "peak_gib", minimum=0.001) for v in peak]
+    require(
+        isinstance(estimate.get("basis"), str) and estimate["basis"].strip(),
+        "describe peak lifetimes, exposed work, overhead and uncertainty",
+    )
+    elapsed = number(estimate["step_ms"], "step_ms", minimum=0.001)
+    uncertainty = number(estimate["uncertainty_ms"], "uncertainty_ms")
+    savings = measured["mean_ms"] - elapsed
+    fits = all(h + task["search"]["margin_gib"] <= c for h, c in zip(peak, capacity))
+    return dict(
+        memory="fits" if fits else "over",
+        peak_gib=peak,
+        predicted_ms=elapsed,
+        estimate=estimate,
+        savings_ms=savings,
+        priority=(savings - uncertainty) / task["search"]["estimate_s"],
+    )
 
 
 def attribute(plan, profile):

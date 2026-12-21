@@ -26,6 +26,21 @@ description: 用 TrainingRSI 在固定集群上优化 FlagScale/Megatron 分布�
 
 ## 开始一次搜索
 
+### Mac 调度四机 H100
+
+按[任务书](examples/qwen36-35b-a3b-h100-32k.md)和[H100 操作指南](references/h100.md)执行。只从 [H100 任务文件](examples/h100_ssh.yaml)和本轮证据开始，禁止引用之前的任务、脚本、日志、报告或缓存。外层会话仅负责调用 Skill 入口和转达状态，不自行搜索布局、执行 SSH 或另开训练队列。复制任务时保留训练条件，使用独立容器和专用目录。先预检，再用独立目录启动。
+
+```bash
+root=$(mktemp -d "$HOME/training-rsi.XXXXXXXX")
+printf '实验目录 %s\n' "$root"
+python scripts/run.py preflight examples/h100_ssh.yaml --root "$root/probe" &&
+python scripts/run.py run examples/h100_ssh.yaml --root "$root/search"
+```
+
+未通过预检时列出阻塞项。任务已创建时沿用 `python scripts/run.py status "$root/search"` 和 `python scripts/run.py resume "$root/search"`。只有协调角色决定布局和派单，执行程序负责探测、互斥、提交、收集和独立验证。初筛和正式复测各有独立参考，采样单不排名。
+
+### 离线回放与昇腾双机
+
 1. 从[离线示例](examples/task.yaml)或[昇腾双机模板](examples/ascend_pair.yaml)复制任务文件到工作目录。冻结模型、输入长度、样本顺序、有效 token、全局 batch、优化器、初始化种子或 checkpoint、精度和误差阈值。相对引用以任务文件的位置为准。根据当前集群核实逐卡容量、设备映射、互联、入口和后端支持，缺少的信息标记为未知。
 2. 设置 `search.layouts`、`budget`、预热与稳态窗口、配对数。第一个合法布局须是可信参考。优先保留通信路径或显存余量不同的起点。为候选和独立复测留出卡时。生产运行先阅读[实验指南](references/experiments.md)中昇腾双机、证据、补丁和预算的说明。真实训练需要已部署的启动器。
 3. 在 Skill 根目录运行以下命令可用合成数据验证完整流程。运行实际任务时换成准备好的 YAML 和独立结果目录。首次运行的搜索目录需要是新路径。

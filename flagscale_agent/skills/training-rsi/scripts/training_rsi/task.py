@@ -41,14 +41,38 @@ def load_task(path: Path):
         task[name] = {**spec, **obj}
         require(task[name], f"missing {name} constraints")
     c = task["cluster"]
-    require(c["backend"] in ("replay", "ascend_pair"), "unknown backend")
+    require(c["backend"] in ("replay", "ascend_pair", "h100_ssh"), "unknown backend")
     world = number(c["world_size"], "world_size", integer=True, minimum=1)
     cap = c["capacity_gib"]
     if not isinstance(cap, list):
         cap = [cap] * world
     require(len(cap) == world, "one capacity per rank required")
     c["capacity_gib"] = [number(x, "capacity_gib", minimum=0.001) for x in cap]
-    if c["backend"] == "ascend_pair":
+    h100 = c["backend"] == "h100_ssh"
+    if h100:
+        from .adapters.h100_pool import validate_cluster
+        from .adapters.h100_training import validate_workload
+
+        validate_cluster(c)
+        validate_workload(task)
+        require("reproduce_nodes" not in c and "origin_id" not in c, "reserved for reproduction")
+        require(world == 32, "H100 requires four eight-GPU nodes")
+        require("replay" not in task and "template" not in task, "no previous run or template")
+        require("layouts" not in task.get("search", {}), "coordinator must propose initial layouts")
+        require("template" not in c, "no previous template")
+        require(
+            task["initial_state"]["mode"] == "init", "H100 cold start needs random initialization"
+        )
+        require(not task["data"].get("mock_data"), "mock data cannot establish a baseline")
+        require(set(task["data"]) == {"manifest"}, "expected only a read-only blend manifest")
+        manifest = task["data"]["manifest"]
+        require(
+            isinstance(manifest, str)
+            and Path(manifest).name == manifest
+            and manifest.endswith(".json"),
+            "invalid input manifest",
+        )
+    elif c["backend"] == "ascend_pair":
         require(world == 32, "ascend_pair requires 2 x 16 ranks")
         launcher = (path.parent / c["launcher"]).resolve(strict=True)
         c["launcher"] = str(launcher)
@@ -84,6 +108,24 @@ def load_task(path: Path):
         m["warmup_updates"] + m["timed_updates"] >= 3,
         "reference must cover the three smoke updates",
     )
+    if "screen" in m:
+        short = m["screen"]
+        require(set(short) == {"warmup_updates", "timed_updates"}, "invalid screen window")
+        number(short["warmup_updates"], "screen warmup", integer=True, minimum=1)
+        number(short["timed_updates"], "screen updates", integer=True, minimum=2)
+        require(
+            sum(short.values()) <= m["warmup_updates"] + m["timed_updates"],
+            "screen longer than formal run",
+        )
+    if h100:
+        require(
+            "screen" in m and (m["warmup_updates"], m["timed_updates"]) == (70, 30),
+            "H100 task needs a short screen and 100 updates measured over 71-100",
+        )
+        require(
+            task["model"]["seq_length"] == 32768 and task["update"]["global_batch_size"] == 256,
+            "Qwen36 H100 workload requires seq 32768 and GBS 256",
+        )
     number(m["pairs"], "pairs", integer=True, minimum=2)
     number(m.setdefault("min_delta_ms", 0), "min_delta_ms")
     require(task["numerics"]["reference"] == "trusted_entry", "expected trusted_entry reference")
@@ -94,11 +136,33 @@ def load_task(path: Path):
     for check in checks:
         for field in ("rtol", "atol"):
             number(check[field], field)
+    if h100:
+        require(
+            len(checks) == 1
+            and checks[0]["metric"] == "loss"
+            and max(checks[0]["rtol"], checks[0]["atol"]) <= 0.001,
+            "invalid H100 loss check",
+        )
     for key, val in task.get("budget", {}).items():
         require(key in ("wall_minutes", "device_hours", "max_runs"), f"unknown budget {key}")
         number(val, key, integer=key == "max_runs")
     s = task.setdefault("search", {})
     # Freeze only explicitly supplied training modules. No model-provided file paths.
+    if h100:
+        require(s.get("max_layouts", 4) >= 2, "H100 needs room for at least two layouts")
+        number(s.setdefault("allocation_wait_s", 60), "allocation_wait_s", integer=True)
+        for group in ("sources", "editable_modules", "patches"):
+            for spec in s.get(group, {}).values():
+                source = Path(spec["source"])
+                base = path.parent.resolve()
+                require(
+                    not source.is_absolute()
+                    and ".." not in source.parts
+                    and (base / source).resolve(strict=True) == base / source
+                    and (base / source).is_file()
+                    and (base / source).stat().st_nlink == 1,
+                    "H100 source must be a local file within the task directory",
+                )
     for group in ("sources", "editable_modules"):
         for module, spec in s.get(group, {}).items():
             require(all(t.isidentifier() for t in module.split(".")), "invalid source module")
@@ -138,7 +202,7 @@ def load_task(path: Path):
         ("max_candidates", 4),
         ("max_depth", 4),
         ("max_decisions", 64),
-        ("timeout_s", 1800),
+        ("timeout_s", 21600 if h100 else 1800),
     ):
         number(s.setdefault(key, default), key, integer=True, minimum=1)
     number(s.setdefault("margin_gib", 0.5), "margin_gib")

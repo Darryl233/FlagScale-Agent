@@ -7,14 +7,57 @@ import os
 import shlex
 import sys
 import time
+from copy import copy
+from hashlib import sha256
 from pathlib import Path
 
+from .isolation import evidence_file, isolated, local_path
 from .state import digest, encode, publish, read
 from .task import require
 
 SKILL = Path(__file__).resolve().parents[2]
 WORKER = SKILL / "scripts/worker.py"
 ROLES = ("coordinator", "attribution", "design", "experiment")
+
+
+def model_config(mode):
+    """Keep the local model and endpoint when explicitly selecting the YAML provider."""
+    from flagscale_agent.react.config import AgentConfig
+
+    require(mode in ("configured", "openai", "anthropic"), "unsupported provider")
+    cfg = AgentConfig.auto_load()
+    if mode != "configured" and mode != cfg.provider:
+        # Overriding a provider resets all three of key, base_url and model.
+        cfg = AgentConfig.auto_load(provider=mode)
+    return cfg
+
+
+def prompt_versions(role):
+    require(role in ROLES, "unknown TrainingRSI role")
+    paths = (
+        "SKILL.md",
+        "references/decisions.md",
+        "system_prompts/common.md",
+        f"system_prompts/{role}.md",
+    )
+    return {name: sha256((SKILL / name).read_bytes()).hexdigest() for name in paths}
+
+
+def evidence(view, root):
+    h100 = "h100_ssh" in (view.get("backend"), view.get("cluster", {}).get("backend"))
+    boundary = root / "evidence" if h100 else root
+    files = {
+        name: evidence_file(boundary, Path(path)) for name, path in view.get("files", {}).items()
+    }
+    if h100:
+        for name, path in files.items():
+            require(path.relative_to(boundary).as_posix() == name, "evidence key mismatch")
+    return files
+
+
+def fingerprint(view, root, versions):
+    files = {k: sha256(p.read_bytes()).hexdigest() for k, p in evidence(view, root).items()}
+    return digest([messages(view), versions, files])
 
 
 def messages(view):
@@ -28,68 +71,171 @@ def messages(view):
     intro, *sections = guide.split("\n## ")
     guides = dict(section.split("\n", 1) for section in sections)
     require(set(guides) == set(ROLES), "incomplete skill decision guide")
+    if "files" in view:
+        view = dict(view, files={key: key for key in view["files"]})
     request = f"{intro}\n## {role}\n{guides[role]}\n本轮只读快照\n{encode(view)}"
     return [{"role": "system", "content": system}, {"role": "user", "content": request}]
 
 
 def role_registry(manager, files, drafts):
-    """Use native tools, scoped to the contract's evidence and private module copies."""
+    """Seal both the registry and its individual tools to this contract."""
     from flagscale_agent.react.tools import ToolRegistry
+    from flagscale_agent.react.tools.base import Tool
     from flagscale_agent.react.tools.edit_file import EditFileTool
     from flagscale_agent.react.tools.load_skill import LoadSkillTool
     from flagscale_agent.react.tools.read_file import ReadFileTool
-    from flagscale_agent.react.tools.shell import ShellTool
+
+    def allowed(name, paths):
+        if not isinstance(name, str) or name not in paths:
+            return None
+        path = paths[name]
+        try:
+            return evidence_file(path.parent, path)
+        except (ValueError, OSError):
+            return None
+
+    class Reader(ReadFileTool):
+        description = "Read a listed snapshot or draft by its file key. Up to 500 lines."
+
+        def execute(self, path, **kwargs):
+            actual = allowed(path, files)
+            if not actual:
+                return "ERROR: use a listed evidence or draft name"
+            return super().execute(path=str(actual), **kwargs).replace(str(actual), path)
+
+    class Editor(EditFileTool):
+        description = "Replace a literal string only in a private draft by its draft/ key."
+
+        def execute(self, path, **kwargs):
+            actual = allowed(path, drafts)
+            if not actual:
+                return "ERROR: use a listed draft name"
+            return super().execute(path=str(actual), **kwargs).replace(str(actual), path)
+
+    class LiteralSearch(Tool):
+        # Preserve the Skill's grep interface without launching a shell, loading
+        # a profile, expanding variables, or accepting any process options.
+        name = "shell"
+        description = "Search one listed file with grep 'literal' file_key. No other commands."
+        parameters = dict(
+            type="object", properties={"command": {"type": "string"}}, required=["command"]
+        )
+
+        def execute(self, command, **kwargs):
+            try:
+                args = shlex.split(command)
+            except ValueError:
+                args = []
+            path = allowed(args[2], files) if len(args) == 3 and args[0] == "grep" else None
+            if not path:
+                return "ERROR: supported command: grep 'literal' file_name"
+            matches = []
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                for i, line in enumerate(stream, 1):
+                    if args[1] in line:
+                        matches.append(f"{i}:{line}")
+                        if len(matches) == 40:
+                            break
+            return "".join(matches) or "No matches"
+
+    class Guide(LoadSkillTool):
+        description = "Load the bundled training-rsi operating guide only."
+
+        def execute(self, name, **kwargs):
+            if name != "training-rsi":
+                return "ERROR: only training-rsi is available"
+            # Ignore all user-configured skill roots, even a same-name override.
+            return (SKILL / "SKILL.md").read_text(encoding="utf-8")
 
     class ScopedRegistry(ToolRegistry):
+        def __init__(self):
+            super().__init__()
+            super().register(Guide(manager))
+            super().register(Reader())
+            super().register(LiteralSearch())
+            if drafts:
+                super().register(Editor())
+
+        def register(self, tool):
+            raise ValueError("TrainingRSI registry is sealed")
+
         def execute(self, tool_name, **kwargs):
-            if tool_name in ("read_file", "edit_file"):
-                name = kwargs.get("path")
-                allowed = drafts if tool_name == "edit_file" else files
-                if not isinstance(name, str) or name not in allowed:
-                    return "ERROR: use a listed evidence or draft name"
-                kwargs["path"] = str(allowed[name])
-            if tool_name == "shell":
-                # Rebuild the command from literals. Never pass model shell syntax through.
-                try:
-                    args = shlex.split(str(kwargs.get("command", "")))
-                except ValueError:
-                    return "ERROR: expected grep 'literal' file_name"
-                if len(args) != 3 or args[0] != "grep" or args[2] not in files:
-                    return "ERROR: supported command: grep 'literal' file_name"
-                kwargs = dict(
-                    command=shlex.join(
-                        ["grep", "-nF", "-m", "40", "--", args[1], str(files[args[2]])]
-                    )
-                )
+            if tool_name not in self._tools:
+                return "ERROR: unavailable in a TrainingRSI decision"
             return super().execute(tool_name, **kwargs)
 
-    registry = ScopedRegistry()
-    registry.register(LoadSkillTool(manager))
-    registry.register(ReadFileTool())
-    registry.register(ShellTool())
-    if drafts:
-        registry.register(EditFileTool())
-    return registry
+    return ScopedRegistry()
 
 
-def react(view, cfg, directory, provider=None):
+def react(view, cfg, directory, provider=None, *, root=None, contract_id=None):
     """A native WorkerAgent turn may invoke tools repeatedly before committing its answer."""
+    root = (root or directory).resolve()
+    with isolated(root):
+        # Native spawn owns this ID. Never accept a session path from agent.yaml.
+        if contract_id:
+            require(
+                Path(contract_id).name == contract_id and contract_id != "..", "invalid contract ID"
+            )
+            session = local_path(root, root / "agents/subagents" / contract_id)
+            os.environ["FLAGSCALE_SESSION_ROOT"] = str(session.parent)
+            os.environ["FLAGSCALE_SESSION_ID"] = contract_id
+        cfg = copy(cfg)
+        cfg._config_path = None
+        cfg.session_dir = None
+        cfg.shell_env = {}
+        cfg.skill_dirs = []
+        return _turn(view, cfg, local_path(root, directory), provider, root)
+
+
+def _turn(view, cfg, directory, provider, root):
     from flagscale_agent.react.agent import WorkerAgent
+    from flagscale_agent.react.guard import GuardRegistry
+    from flagscale_agent.react.guard.arg_type import ArgTypeGuard
+    from flagscale_agent.react.guard.time_budget import TimeBudgetGuard
     from flagscale_agent.react.skills import SkillManager
 
     system, request = messages(view)
-    manager = SkillManager(cfg.skill_dirs)
-    files = {name: Path(path) for name, path in view.get("files", {}).items()}
+    manager = SkillManager([])
+    files = evidence(view, root)
     drafts = {}
     if view["role"] == "design":
-        for module in view["editable_modules"]:
+        for module in view.get("editable_modules", []):
+            require(all(part.isidentifier() for part in module.split(".")), "invalid draft module")
             name = f"draft/{module}"
-            path = directory / "drafts" / f"{module}.py"
+            path = local_path(directory, directory / "drafts" / f"{module}.py")
             publish(path, files[f"source/{module}"].read_text(encoding="utf-8"))
             drafts[name] = files[name] = path
 
     class SkillAgent(WorkerAgent):
         answer = None
+
+        def _register_tools(self):
+            raise RuntimeError("TrainingRSI requires its scoped registry")
+
+        def _build_kernel(self):
+            # Generic workspace guards can open paths from tool arguments,
+            # invoke validators or inject knowledge outside the contract.
+            kernel = super()._build_kernel()
+            guards = GuardRegistry()
+            guards.register(ArgTypeGuard(tool_registry=self.tool_registry))
+            guards.register(TimeBudgetGuard(stats_fn=self._task_budget_stats))
+            kernel.deps.guard_registry = guards
+            return kernel
+
+        def _execute_tools(self, tool_calls):
+            # Route even special calls (recall/evict) through the same boundary.
+            if any(call["name"] == "edit_file" for call in tool_calls):
+                # Native batches run concurrently. Preserve draft edits and
+                # subsequent readbacks in the order the designer requested.
+                results = []
+                for call in tool_calls[:20]:
+                    results.append(self._tool_executor.execute_single(call))
+                    if call["name"] == "edit_file":
+                        self._tool_call_cache.clear()
+                return results + ["ERROR: batch limited to 20 calls"] * (
+                    len(tool_calls) - len(results)
+                )
+            return self._tool_executor.execute_batch(tool_calls)
 
         def _refresh_system_prompt(self, *args, **kwargs):
             self.history.set_system_prompt(system["content"])
@@ -114,45 +260,57 @@ def react(view, cfg, directory, provider=None):
     if "module" in decision:
         key = "draft/" + decision["module"]
         require(key in drafts, "module is not editable in this contract")
-        decision["replacement"] = drafts[key].read_text(encoding="utf-8")
+        decision["replacement"] = evidence_file(directory, drafts[key]).read_text(encoding="utf-8")
     return decision
 
 
 class AgentPolicy:
     def __init__(self, root, provider):
-        from flagscale_agent.react.config import AgentConfig
-
-        cfg = AgentConfig.auto_load(**({} if provider == "configured" else {"provider": provider}))
+        self.root = root.resolve()
+        with isolated(self.root):
+            cfg = model_config(provider)
         require(
             cfg.api_key,
             "model credentials required for autonomous search; configure FlagScale and resume",
         )
-        self.root = root
         self.provider = provider
 
     def batch(self, views):
         """Independent investigations can run concurrently. The parent alone owns the devices."""
+        with isolated(self.root):
+            return self._dispatch(views)
+
+    def _dispatch(self, views):
         from flagscale_agent.react.multi_agent.dispatch import poll_dispatch, start_dispatch_many
         from flagscale_agent.react.multi_agent.ledger import TaskLedger
         from flagscale_agent.react.multi_agent.spawn import SpawnWorkerTool
 
-        requests = [digest(messages(v)) for v in views]
-        base = self.root / "agents" / digest([self.provider, requests])
+        root = self.root
+
+        class ScopedSpawn(SpawnWorkerTool):
+            def _popen_kwargs(self, env, log_fh):
+                options = super()._popen_kwargs(env, log_fh)
+                options["cwd"] = local_path(root, Path(env["FLAGSCALE_OUTPUT_DIR"]))
+                return options
+
+        versions = [prompt_versions(v["role"]) for v in views]
+        requests = [fingerprint(v, self.root, h) for v, h in zip(views, versions)]
+        base = local_path(self.root, self.root / "agents" / digest([self.provider, requests]))
         directory = base
         attempt = 0
         while (directory / "failed.json").exists():
             attempt += 1
-            directory = base / f"retry-{attempt}"
+            directory = local_path(base, base / f"retry-{attempt}")
         ledger = TaskLedger(str(self.root / "ledger"))
         handle = directory / "dispatch.json"
-        spawn = SpawnWorkerTool(
+        spawn = ScopedSpawn(
             agent_bin=str(WORKER), ledger=ledger, session_dir=str(self.root / "agents")
         )
         specs = []
         for i, (view, request_id) in enumerate(zip(views, requests)):
-            path = directory / str(i)
+            path = local_path(self.root, directory / str(i))
             ctx = path / "context.json"
-            out = path / "out/result.json"
+            out = local_path(self.root, path / "out/result.json")
             if not handle.exists():
                 publish(ctx, view)
                 out.parent.mkdir(exist_ok=True)
@@ -162,6 +320,7 @@ class AgentPolicy:
                     constraints=dict(
                         rsi_role=view["role"],
                         rsi_request=request_id,
+                        prompt_versions=versions[i],
                         provider=self.provider,
                         writable=[str(out.parent)],
                     ),
@@ -181,10 +340,11 @@ class AgentPolicy:
                 )
             )
         if handle.exists():
-            job = read(handle)
+            job = read(evidence_file(directory, handle))
+            require(job.get("requests") == requests, "stale dispatch handle")
         else:
             job = start_dispatch_many(specs, degree=len(specs), spawn=spawn, ledger=ledger)
-            job = dict(job, owner=os.getpid(), deadline=time.time() + 620)
+            job = dict(job, owner=os.getpid(), deadline=time.time() + 620, requests=requests)
             publish(handle, job)
         while True:
             res = poll_dispatch(job["dispatch_id"], ledger=ledger)
@@ -209,36 +369,45 @@ class AgentPolicy:
         results = []
         for spec, request_id, record in zip(specs, requests, res["records"]):
             require(record["passed"], f"worker result rejected: {record}")
-            output = read(spec["output_ptr"])
+            output = read(evidence_file(self.root, Path(spec["output_ptr"])))
             require(output["request_id"] == request_id, "worker returned stale decision")
+            require(
+                output["prompt_versions"] == spec["constraints"]["prompt_versions"], "role changed"
+            )
             results.append(
                 dict(
                     output["decision"],
                     dispatch_id=job["dispatch_id"],
                     contract_id=record["task_id"],
+                    request_id=request_id,
+                    prompt_versions=output["prompt_versions"],
                 )
             )
         return results
 
 
 def worker_main(provider=None):
-    from flagscale_agent.react.config import AgentConfig
     from flagscale_agent.react.multi_agent.ledger import TaskLedger
     from flagscale_agent.react.multi_agent.report_result import ReportResultTool
     from flagscale_agent.react.multi_agent.wiring import finalize_worker_if_no_report
 
-    ledger = TaskLedger(os.environ["FLAGSCALE_TASKS_DIR"])
+    ledger_path = Path(os.environ["FLAGSCALE_TASKS_DIR"])
+    root = ledger_path.parent.resolve()
+    ledger = TaskLedger(str(local_path(root, ledger_path)))
     try:
         contract = ledger.get(os.environ["FLAGSCALE_TASK_ID"]).contract
-        view = read(contract.inputs[0]["value"])
-        request_id = digest(messages(view))
+        view = read(evidence_file(root / "agents", Path(contract.inputs[0]["value"])))
+        require(view["role"] == contract.constraints["rsi_role"], "wrong agent role")
+        versions = prompt_versions(view["role"])
+        require(versions == contract.constraints["prompt_versions"], "role changed")
+        request_id = fingerprint(view, root, versions)
         require(request_id == contract.constraints["rsi_request"], "skill or snapshot changed")
         mode = contract.constraints["provider"]
-        cfg = AgentConfig.auto_load(**({} if mode == "configured" else {"provider": mode}))
+        cfg = model_config(mode)
         cfg.time_budget_sec = 600
-        out = Path(contract.output_ptr)
-        decision = react(view, cfg, out.parent, provider)
-        publish(out, dict(request_id=request_id, decision=decision))
+        out = local_path(root / "agents", Path(contract.output_ptr))
+        decision = react(view, cfg, out.parent, provider, root=root, contract_id=contract.id)
+        publish(out, dict(request_id=request_id, prompt_versions=versions, decision=decision))
         report = ReportResultTool(ledger=ledger).execute(
             summary="Decision saved", claim={"goal_met": True}, files_written=[str(out)]
         )

@@ -14,7 +14,7 @@ from pathlib import Path
 from .adapters import replay
 from .state import Conflict, digest, publish, read
 from .task import number, require
-from .verify import validate_run
+from .verify import measurement_for, validate_run
 
 
 class Pending(RuntimeError):
@@ -42,7 +42,8 @@ class ExperimentWorker:
     def __init__(self, state):
         self.state = state
         self.task = state.task
-        self.live = self.task["cluster"]["backend"] == "ascend_pair"
+        self.backend = self.task["cluster"]["backend"]
+        self.live = self.backend != "replay"
 
     def affordable(self, n):
         status = self.state.status()
@@ -84,11 +85,16 @@ class ExperimentWorker:
                 reference=reference,
                 **fields,
             )
+            if self.backend == "h100_ssh":
+                order["devices"] = state.get("facts", "cluster")["devices"]
+                order["measurement"] = measurement_for(self.task, order)
+                order["experiment_id"] = state.get("refs", "experiment_id")
             if kind == "profile" and "capture" not in order:
+                window = measurement_for(self.task, kind)
                 order["capture"] = dict(
                     global_ranks=self.task["search"]["profile_ranks"],
-                    skip_steps=self.task["measurement"]["warmup_updates"],
-                    steps=min(2, self.task["measurement"]["timed_updates"]),
+                    skip_steps=window["warmup_updates"],
+                    steps=min(2, window["timed_updates"]),
                 )
             state.commit(
                 [
@@ -111,10 +117,20 @@ class ExperimentWorker:
         publish(state.root / "orders" / order["order_id"] / "order.json", order)
         receipt = work / "receipt.json"
         if not receipt.exists():
-            if self.live:
+            if self.backend == "h100_ssh":
+                from .adapters import h100_ssh
+
+                h100_ssh.execute(self.task, plan, order, work)
+            elif self.live:
                 self.launch(work, order, plan)
             else:
                 publish(receipt, replay.run(self.task, plan, order, work))
+        if self.backend == "h100_ssh":
+            # The terminal receipt is durable before the group is released.
+            # Retry release if the Mac disconnected in between.
+            from .adapters import h100_ssh
+
+            h100_ssh.release_completed(work, order)
         return self.record(order, plan, read(receipt))
 
     def launch(self, work, order, plan):
@@ -159,6 +175,8 @@ class ExperimentWorker:
             receipt_digest=digest(raw),
             device_seconds=number(raw["device_seconds"], "device_seconds"),
         )
+        if self.backend == "h100_ssh" and raw.get("errors"):
+            result["diagnostics"] = raw["errors"][:4]
         try:
             result.update(validate_run(self.task, plan, order, raw, reference), valid=True)
         except (ValueError, KeyError, IndexError, TypeError) as e:

@@ -17,6 +17,7 @@ import yaml
 from ..layouts import FIELDS
 from ..state import digest, encode, publish, read
 from ..task import load_yaml, require
+from ..verify import measurement_for
 from .observe import file_hash
 from .profile import summarize_rank
 
@@ -94,10 +95,9 @@ def normalize(task, plan, order, records, validation):
     layout = plan["layout"]
     model = plan["config"]["train"]["model"]
     mode = model.get("recompute", {}).get("recompute_granularity")
-    m = task["measurement"]
-    smoke = order["kind"] == "smoke"
-    warmup = 0 if smoke else m["warmup_updates"]
-    count = 3 if smoke else warmup + m["timed_updates"]
+    m = measurement_for(task, order)
+    warmup = m["warmup_updates"]
+    count = warmup + m["timed_updates"]
     gbs = model["global_batch_size"]
     expected = {field: layout[key] for key, field in FIELDS.items()}
     expected.update(
@@ -232,9 +232,9 @@ def run(task, plan, order, work):
     cfg = deepcopy(plan["config"])
     exp = cfg["experiment"]
     require("FLAGSCALE_PROFILE_ORIGINAL_ENTRYPOINT" not in exp.get("envs", {}), "profiled template")
-    m = task["measurement"]
+    m = measurement_for(task, order)
     smoke = order["kind"] == "smoke"
-    count = 3 if smoke else m["warmup_updates"] + m["timed_updates"]
+    count = m["warmup_updates"] + m["timed_updates"]
     profile = order["kind"] == "profile"
     command = [sys.executable, str(launcher)]
     if profile:
@@ -261,7 +261,7 @@ def run(task, plan, order, work):
         invoke(launcher, "push", observer, observer)
         control = dict(
             entrypoint=exp["task"]["entrypoint"],
-            warmup=0 if smoke else m["warmup_updates"],
+            warmup=m["warmup_updates"],
             count=count,
             profile=profile,
         )
