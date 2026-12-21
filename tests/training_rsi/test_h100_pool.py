@@ -11,10 +11,13 @@ from uuid import UUID
 import pytest
 from training_rsi.adapters import h100_pool as pool
 
+SHARED = "/srv/synthetic-team"
+
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(pool, "LOCK_DIR", tmp_path / "leases")
+    monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", SHARED)
 
 
 @pytest.fixture
@@ -22,11 +25,15 @@ def rig(monkeypatch):
     hosts = [f"10.8.1.{i}" for i in range(1, 9)]
     cluster = dict(
         world_size=32,
+        gpus_per_node=8,
+        capacity_gib=80,
+        python="/opt/training/bin/python3",
+        framework_root="/opt/framework",
         hosts=hosts,
         container="training-rsi-test",
         image_id="sha256:" + "a" * 64,
-        work_dir=f"{pool.SHARED}/job",
-        inputs_dir=f"{pool.SHARED}/inputs",
+        work_dir=f"{SHARED}/job",
+        inputs_dir=f"{SHARED}/inputs",
     )
     nodes = {}
     for i, host in enumerate(hosts):
@@ -63,7 +70,7 @@ def rig(monkeypatch):
             raise RuntimeError("unreachable")
         if script.startswith("docker inspect"):
             return json.dumps(node.meta)
-        assert f"docker exec -i {node.meta[0]} " in script
+        assert f"docker exec -i {node.meta[0]} {cluster['python']} " in script
         if node.busy:
             return "busy\n"
         return "\n".join(
@@ -109,9 +116,7 @@ def test_dynamic_selection_and_reconnect(rig, tmp_path):
 
 def test_unsafe_mounts_or_container_fail_before_exec(rig, tmp_path):
     task, nodes = rig
-    nodes[0].meta[4].append(
-        dict(Type="bind", Source=str(pool.SHARED), Destination="/mnt", RW=False)
-    )
+    nodes[0].meta[4].append(dict(Type="bind", Source=str(SHARED), Destination="/mnt", RW=False))
     nodes[1].meta[4][0]["RW"] = True
     nodes[2].meta[4][1]["Source"] = "/tmp/incorrect"
     nodes[3].meta[3] = True
@@ -128,10 +133,19 @@ def test_unsafe_mounts_or_container_fail_before_exec(rig, tmp_path):
 @pytest.mark.parametrize(
     "change",
     [
-        dict(work_dir=str(pool.SHARED)),
-        dict(inputs_dir=f"{pool.SHARED}/job/data"),
-        dict(inputs_dir=f"{pool.SHARED}/../private"),
+        dict(work_dir=str(SHARED)),
+        dict(inputs_dir=f"{SHARED}/job/data"),
+        dict(inputs_dir=f"{SHARED}/../private"),
         dict(container="x;pwd"),
+        dict(python="/usr/bin/bash"),
+        dict(world_size=30),
+        dict(world_size=0),
+        dict(gpus_per_node=0),
+        dict(gpus_per_node=True),
+        dict(framework_root=f"{SHARED}/old/framework"),
+        dict(python=f"{SHARED}/old/python3"),
+        dict(storage_root="/"),
+        dict(inputs_dir="/srv/other-team/inputs"),
         dict(hosts=["-oProxyCommand", "b", "c", "d"]),
         dict(reproduce_nodes=["10.8.1.1"] * 4),
         dict(reproduce_nodes=[f"10.8.2.{n}" for n in range(4)]),
@@ -218,3 +232,49 @@ def test_ssh_environment_and_failure(monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake)
     with pytest.raises(RuntimeError, match="timed out"):
         pool.ssh(host, "command", timeout=9)
+
+
+def test_pool_uses_requested_node_geometry(rig, tmp_path):
+    task, nodes = rig
+    cluster = task["cluster"]
+    cluster.update(world_size=6, gpus_per_node=2)
+    for i, node in enumerate(nodes):
+        node.first = node.first[:2]
+        node.second = node.second[:2]
+        node.inside["devices"] = node.inside["devices"][:2]
+        node.inside["links"] = [["X", "NV18"], ["NV18", "X"]]
+        node.inside["ports"] = {"mlx5_0/1": 200 if i < 5 else 400}
+    info = pool.discover(task, tmp_path)
+    assert info["world_size"] == len(info["devices"]) == 6
+    assert info["nodes"] == cluster["hosts"][-3:]
+    assert pool.pinned(task, tmp_path) == info
+    cluster["gpus_per_node"] = 3
+    with pytest.raises(ValueError, match="cluster changed"):
+        pool.pinned(task, tmp_path)
+
+
+@pytest.mark.parametrize("authorization", [None, "/", "relative", "/srv/different", "/srv/../srv"])
+def test_storage_authorization_required_for_resume(rig, tmp_path, monkeypatch, authorization):
+    task, nodes = rig
+    pool.discover(task, tmp_path)
+    for n in nodes:
+        n.scripts.clear()
+    if authorization is None:
+        monkeypatch.delenv("TRAINING_RSI_STORAGE_ROOT")
+    else:
+        monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", authorization)
+    for fn in (pool.pinned, pool.discover):
+        with pytest.raises(ValueError, match="TRAINING_RSI_STORAGE_ROOT"):
+            fn(task, tmp_path)
+    assert all(not n.scripts for n in nodes)
+
+
+def test_resume_checks_identity_without_requiring_idle(rig):
+    task, nodes = rig
+    nodes[0].busy = True
+    cluster = task["cluster"]
+    ip = cluster["hosts"][0]
+    pool.confirm_container(cluster, ip, nodes[0].meta[0])
+    with pytest.raises(ValueError, match="replaced"):
+        pool.confirm_container(cluster, ip, "f" * 64)
+    assert all(s.startswith("docker inspect") for s in nodes[0].scripts)

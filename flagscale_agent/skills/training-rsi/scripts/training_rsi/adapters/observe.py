@@ -55,6 +55,24 @@ class Overlay:
         return importlib.util.spec_from_file_location(fullname, self.location)
 
 
+def loaded_patch(spec):
+    loaded = sys.modules.get(spec["module"])
+    path = getattr(loaded, "__file__", None)
+    if not path or Path(path).resolve() != Path(__file__).with_name("variant.py").resolve():
+        raise RuntimeError(f"patch not loaded for {spec['module']}")
+    checksum = file_hash(path)
+    if checksum != spec["patched_sha256"]:
+        raise RuntimeError(f"loaded patch changed for {spec['module']}")
+    return checksum
+
+
+def write_rank(rec):
+    output = Path(__file__).parent / f"rank_{rec['rank']}.json"
+    tmp = output.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rec, allow_nan=False))
+    tmp.replace(output)
+
+
 def install(frame, target, control):
     import torch
     import torch.distributed as dist
@@ -136,17 +154,13 @@ def install(frame, target, control):
         if i + 1 == control["count"]:
             rec["elapsed_ms"] = (sync() - rec["start_ns"]) / 1e6
             if "patch" in control:
-                loaded = sys.modules[control["patch"]["module"]]
-                rec["loaded_sha256"] = file_hash(loaded.__file__)
+                rec["loaded_sha256"] = loaded_patch(control["patch"])
             rec["peak_gib"] = device.max_memory_allocated() / 2**30
             rec["reserved_gib"] = device.max_memory_reserved() / 2**30
             rec["capacity_gib"] = (
                 device.get_device_properties(device.current_device()).total_memory / 2**30
             )
-            output = Path(__file__).parent / f"rank_{rank}.json"
-            tmp = output.with_suffix(".tmp")
-            tmp.write_text(json.dumps(rec, allow_nan=False))
-            tmp.replace(output)
+            write_rank(rec)
         return result
 
     ns["train_step"] = step
@@ -159,7 +173,23 @@ def main():
         sys.meta_path.insert(0, Overlay(control["patch"], Path(__file__).with_name("variant.py")))
     if control.get("profile"):
         sys.path[0] = str(target.parent)
-        runpy.run_path(str(target), run_name="__main__")
+        try:
+            runpy.run_path(str(target), run_name="__main__")
+        except SystemExit as exc:
+            if exc.code not in (None, 0):
+                raise
+        # Profiling uses the launcher's hooks instead of the timed train_step
+        # wrapper. Every training rank still needs to attest its loaded variant.
+        if "patch" in control:
+            write_rank(
+                dict(
+                    rank=int(os.environ["RANK"]),
+                    world=int(os.environ["WORLD_SIZE"]),
+                    run_id=control["run_id"],
+                    profiler=True,
+                    loaded_sha256=loaded_patch(control["patch"]),
+                )
+            )
         return
     if sys.getprofile() is not None or "FLAGSCALE_PROFILE_ORIGINAL_ENTRYPOINT" in os.environ:
         raise RuntimeError("profiling enabled in timing run")

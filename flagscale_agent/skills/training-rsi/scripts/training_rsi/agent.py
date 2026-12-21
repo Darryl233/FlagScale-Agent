@@ -18,11 +18,7 @@ from .task import require
 SKILL = Path(__file__).resolve().parents[2]
 WORKER = SKILL / "scripts/worker.py"
 ROLES = ("coordinator", "attribution", "design", "experiment")
-TASK_GUIDES = {
-    "h100_ssh": "references/h100.md",
-    "ascend_pair": "references/experiments.md",
-    "replay": "references/experiments.md",
-}
+TOOL_GUIDE = "references/tools.md"
 
 
 def model_config(mode):
@@ -46,13 +42,6 @@ def prompt_versions(role):
     return {name: sha256((SKILL / name).read_bytes()).hexdigest() for name in system_files(role)}
 
 
-def task_guide(view):
-    """Offer only the current backend's guide. Read its contents on tool use."""
-    backend = view.get("backend") or view.get("cluster", {}).get("backend")
-    name = TASK_GUIDES.get(backend)
-    return {name: SKILL / name} if name else {}
-
-
 def evidence(view, root):
     h100 = "h100_ssh" in (view.get("backend"), view.get("cluster", {}).get("backend"))
     boundary = root / "evidence" if h100 else root
@@ -74,10 +63,8 @@ def messages(view):
     system = "\n\n".join(
         (SKILL / name).read_text(encoding="utf-8").strip() for name in system_files(view["role"])
     )
-    guides = task_guide(view)
-    if "files" in view or guides:
-        keys = [*view.get("files", {}), *guides]
-        view = dict(view, files={key: key for key in keys})
+    keys = [*view.get("files", {}), TOOL_GUIDE]
+    view = dict(view, files={key: key for key in keys})
     return [{"role": "system", "content": system}, {"role": "user", "content": encode(view)}]
 
 
@@ -201,7 +188,7 @@ def _turn(view, cfg, directory, provider, root):
     system, request = messages(view)
     manager = SkillManager([])
     files = evidence(view, root)
-    files.update(task_guide(view))
+    files[TOOL_GUIDE] = SKILL / TOOL_GUIDE
     drafts = {}
     if view["role"] == "design":
         for module in view.get("editable_modules", []):

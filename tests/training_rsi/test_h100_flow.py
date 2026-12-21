@@ -1,6 +1,7 @@
 """Run the H100 CLI end to end with synthetic model decisions and hardware receipts."""
 
 from contextlib import closing
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -8,7 +9,7 @@ from training_rsi import agent, cli
 from training_rsi.adapters import h100_pool, h100_ssh
 from training_rsi.state import State, publish, read
 
-TASK = agent.SKILL / "examples/h100_ssh.yaml"
+TASK = Path(__file__).parents[2] / "tasks/training-rsi/qwen36-h100/task.yaml"
 
 
 class Decisions:
@@ -61,6 +62,7 @@ class Decisions:
             )
         assert role == "coordinator" and "layout_examples" not in v
         assert len(v["cluster"]["nodes"]) == 4
+        assert "task/guide.md" in v["files"]
         if not v["plans"]:
             layouts = [
                 dict(tp=2, pp=1, cp=1, ep=4, etp=2, mbs=mb, edits={"sequence_parallel": True})
@@ -175,6 +177,7 @@ class Hardware:
 
 @pytest.fixture
 def hardware(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", "/public-nvme/flagscale/liyuzhuo")
     hw = Hardware()
     monkeypatch.setattr(h100_pool, "LOCK_DIR", tmp_path / "locks")
     monkeypatch.setattr(h100_pool, "ssh", lambda *a, **k: pytest.fail("no live SSH in this test"))

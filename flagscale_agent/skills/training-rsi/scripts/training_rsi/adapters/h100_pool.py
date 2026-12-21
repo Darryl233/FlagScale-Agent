@@ -19,14 +19,12 @@ from pathlib import Path, PurePosixPath
 from ..state import digest, publish, read
 from ..task import require
 
-PYTHON = "/root/miniconda3/envs/flagscale-train/bin/python"
-SHARED = PurePosixPath("/public-nvme/flagscale/liyuzhuo")
 # All experiment roots and FLAGSCALE_HOME sandboxes must contend on the same database.
 LOCK_DIR = Path.home() / ".flagscale" / "training-rsi" / "locks"
 
 
 class GroupUnavailable(ValueError):
-    """No authorized four-node group is currently usable."""
+    """No authorized group of the requested size is currently usable."""
 
 
 @contextmanager
@@ -64,15 +62,65 @@ def release(root, devices, owner):
     _change(root, devices, owner, False)
 
 
+def _absolute(value, name):
+    require(isinstance(value, str) and value.isprintable(), f"invalid {name}")
+    path = PurePosixPath(value)
+    require(
+        path.anchor == "/" and path.name and str(path) == value and ".." not in path.parts,
+        f"expected a canonical absolute path for {name}",
+    )
+    return path
+
+
+def node_count(cluster):
+    world, per_node = cluster["world_size"], cluster["gpus_per_node"]
+    require(
+        type(world) is int
+        and type(per_node) is int
+        and world > 0
+        and per_node > 0
+        and world % per_node == 0,
+        "world_size must fill an integral number of H100 nodes",
+    )
+    return world // per_node
+
+
 def validate_cluster(cluster):
+    """Trust only the launching Mac's allowlist, including when resuming a saved task."""
+    storage = _absolute(os.environ.get("TRAINING_RSI_STORAGE_ROOT"), "TRAINING_RSI_STORAGE_ROOT")
+    require("storage_root" not in cluster, "storage authorization cannot come from a task")
+    inputs, work = (_absolute(cluster[k], k) for k in ("inputs_dir", "work_dir"))
+    require(
+        storage in inputs.parents and storage in work.parents,
+        "inputs and work must be below TRAINING_RSI_STORAGE_ROOT",
+    )
+    require(
+        inputs != work and inputs not in work.parents and work not in inputs.parents,
+        "overlapping input and work mounts",
+    )
+    executable = _absolute(cluster["python"], "python")
+    framework = _absolute(cluster["framework_root"], "framework_root")
+    require(
+        re.fullmatch(r"python(?:3(?:[.][0-9]+)?)?", executable.name)
+        and ":" not in str(framework)
+        and ":" not in str(executable),
+        "expected Python interpreter and a single framework directory",
+    )
+    require(
+        all(
+            path != storage and storage not in path.parents and path not in storage.parents
+            for path in (executable, framework)
+        ),
+        "training runtime must come from the image",
+    )
+    count = node_count(cluster)
     hosts = cluster["hosts"]
     require(
-        cluster["world_size"] == 32
-        and isinstance(hosts, list)
-        and 4 <= len(hosts) <= 8
+        isinstance(hosts, list)
+        and len(hosts) >= count
         and all(isinstance(h, str) and str(IPv4Address(h)) == h for h in hosts)
         and len(set(hosts)) == len(hosts),
-        "expected 4–8 authorized H100 IPv4 hosts for 32 ranks",
+        "expected authorized H100 IPv4 hosts for all ranks",
     )
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", cluster["container"]), "bad container name")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", cluster["image_id"]), "bad image ID")
@@ -80,25 +128,28 @@ def validate_cluster(cluster):
         nodes = cluster["reproduce_nodes"]
         require(
             isinstance(nodes, list)
-            and len(nodes) == len(set(nodes)) == 4
+            and len(nodes) == len(set(nodes)) == count
             and set(nodes) <= set(hosts),
-            "expected four authorized reproduction hosts",
+            "expected authorized reproduction hosts",
         )
-    paths = []
-    for name in ("inputs_dir", "work_dir"):
-        value = cluster[name]
-        path = PurePosixPath(value)
-        require(
-            SHARED in path.parents
-            and str(path) == value
-            and ".." not in path.parts
-            and value.isprintable(),
-            f"invalid {name} under {SHARED}",
-        )
-        paths.append(path)
-    a, b = paths
+
+
+def validate_group(cluster, group):
+    validate_cluster(cluster)
+    nodes = group["nodes"]
+    require(group["cluster_id"] == digest(cluster), "pinned H100 cluster changed")
     require(
-        a != b and a not in b.parents and b not in a.parents, "overlapping input and work mounts"
+        isinstance(nodes, list)
+        and len(nodes) == len(set(nodes)) == node_count(cluster)
+        and set(nodes) <= set(cluster["hosts"])
+        and nodes == cluster.get("reproduce_nodes", nodes),
+        "invalid pinned nodes",
+    )
+    devices = group["devices"]
+    require(len(devices) == len(set(devices)) == cluster["world_size"], "invalid pinned devices")
+    require(
+        all(re.fullmatch(r"[0-9a-f]{64}", group["container_ids"][h]) for h in nodes),
+        "invalid pinned container",
     )
 
 
@@ -227,29 +278,40 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             continue
 def smi(*args):
     return subprocess.check_output(['nvidia-smi', *args], text=True).splitlines()
+devices = smi('--query-gpu=uuid', '--format=csv,noheader')
+matrix = [line.split() for line in smi('topo', '-m')]
+links = [row[1:len(devices)+1] for row in matrix if row and row[0].startswith('GPU') and row[0][3:].isdigit()]
 print(json.dumps(dict(
-    devices=smi('--query-gpu=uuid', '--format=csv,noheader'),
-    links=[row.split()[1:9] for row in smi('topo', '-m') if row.startswith('GPU')],
+    devices=devices, links=links,
     inodes=[os.stat(src).st_ino, os.stat(work).st_ino], ports=ports, routes=routes)))
 """
 
 
-def _gpus(lines):
+def _gpus(lines, width):
     devices, capacity, drivers = [], [], set()
     for index, uuid, model, total, used, util, driver in csv.reader(lines, skipinitialspace=True):
         require(
             int(index) == len(devices)
             and re.fullmatch(r"GPU-[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}", uuid, re.ASCII | re.I)
             and "H100" in model
-            and int(total) >= 80000,
+            and int(total) > 0,
             "unexpected H100 device",
         )
         require(0 <= int(used) <= 32 and int(util) == 0, "GPU not idle")
         devices.append(uuid)
         capacity.append(int(total))
         drivers.add(driver)
-    require(len(devices) == len(set(devices)) == 8 and len(drivers) == 1, "incomplete host")
+    require(len(devices) == len(set(devices)) == width and len(drivers) == 1, "incomplete host")
     return dict(devices=devices, memory_mib=capacity, driver=drivers.pop())
+
+
+def confirm_container(cluster, host, expected):
+    """Confirm the authorized container identity without requiring an idle GPU."""
+    validate_cluster(cluster)
+    require(host in cluster["hosts"], "unexpected recovery host")
+    inspect = _INSPECT + shlex.quote(cluster["container"])
+    current = _container(cluster, json.loads(ssh(host, inspect + "\n")))
+    require(current == expected, "container replaced since submission")
 
 
 def _probe(cluster, host):
@@ -261,7 +323,7 @@ def _probe(cluster, host):
         "exec",
         "-i",
         cid,
-        PYTHON,
+        cluster["python"],
         "-I",
         "-B",
         "-",
@@ -282,16 +344,20 @@ def _probe(cluster, host):
     )
     rows = ssh(host, script).splitlines()
     require("busy" not in rows, "compute process or launcher active")
-    require(len(rows) == 18, "missing GPU samples")
-    facts = _gpus(rows[:8])
-    require(facts == _gpus(rows[9:17]), "host devices changed")
+    width = cluster["gpus_per_node"]
+    require(len(rows) == 2 * width + 2, "missing GPU samples")
+    facts = _gpus(rows[:width], width)
+    require(facts == _gpus(rows[width + 1 : -1], width), "host devices changed")
     require(_container(cluster, json.loads(rows[-1])) == cid, "container replaced")
-    info = json.loads(rows[8])
+    info = json.loads(rows[width])
     require(facts["devices"] == info["devices"], "container GPU UUID mismatch")
     links = info["links"]
     require(
-        len(links) == 8
-        and all(len(row) == 8 and any(v.startswith("NV") for v in row) for row in links),
+        len(links) == width
+        and all(
+            len(row) == width and (width == 1 or any(v.startswith("NV") for v in row))
+            for row in links
+        ),
         "missing NVLink topology",
     )
     require(
@@ -311,19 +377,25 @@ def pinned(task, root):
     if not path.exists():
         return None
     group = read(path)
-    require(group["cluster_id"] == digest(task["cluster"]), "pinned H100 cluster changed")
-    require(
-        len(group["nodes"]) == len(set(group["nodes"])) == 4
-        and set(group["nodes"]) <= set(task["cluster"]["hosts"]),
-        "invalid pinned nodes",
-    )
+    validate_group(task["cluster"], group)
     return group
 
 
 def _group(cluster, hosts, info):
     rows = [info[h] for h in hosts]
     devices = [gpu for row in rows for gpu in row["devices"]]
-    require(len(set(devices)) == 32, "duplicate physical GPU")
+    require(len(set(devices)) == cluster["world_size"], "duplicate physical GPU")
+    # Inventory uses advertised GiB. Account for device memory reserved by the
+    # driver. Timing receipts independently enforce actual per-rank capacities.
+    capacities = [n for row in rows for n in row["memory_mib"]]
+    expected = cluster["capacity_gib"]
+    if not isinstance(expected, list):
+        expected = [expected] * cluster["world_size"]
+    require(
+        len(expected) == len(capacities)
+        and all((n + 1023) // 1024 >= target for n, target in zip(capacities, expected)),
+        "insufficient physical GPU capacity",
+    )
     require(
         all(
             row["inodes"] == rows[0]["inodes"] and row["driver"] == rows[0]["driver"]
@@ -337,7 +409,7 @@ def _group(cluster, hosts, info):
     )
     return dict(
         backend="h100_ssh",
-        world_size=32,
+        world_size=cluster["world_size"],
         cluster_id=digest(cluster),
         nodes=list(hosts),
         devices=devices,
@@ -355,7 +427,7 @@ def discover(task, root, *, exclude=()):
     root = Path(root).resolve()
     prior = pinned(task, root)
     info, rejected = {}, {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor() as pool:
         pending = {host: pool.submit(_probe, cluster, host) for host in cluster["hosts"]}
         for host, future in pending.items():
             try:
@@ -368,23 +440,28 @@ def discover(task, root, *, exclude=()):
     for host, row in info.items():
         if host in blocked or not blocked.isdisjoint(row["devices"]):
             rejected[host] = "excluded or leased by another experiment"
-    choices, failures = [], set()
+    selected, failures = None, set()
     fixed = prior["nodes"] if prior else cluster.get("reproduce_nodes")
     available = set(info) - set(rejected)
-    for hosts in [fixed] if fixed else combinations(sorted(available), 4):
+    count = node_count(cluster)
+    # Try the highest minimum active link capacity first. Stop at the first
+    # compatible group instead of materializing all C(pool_size, count) records.
+    ordered = sorted(available, key=lambda h: (-sum(info[h]["topology"]["ports"].values()), h))
+    groups = (
+        (*prefix, ordered[end])
+        for end in range(count - 1, len(ordered))
+        for prefix in combinations(ordered[:end], count - 1)
+    )
+    for hosts in [fixed] if fixed else groups:
         if not available.issuperset(hosts):
             continue
         try:
             group = _group(cluster, hosts, info)
             require(not prior or group == prior, "pinned device, container or topology changed")
-            choices.append(group)
+            selected = group
+            break
         except ValueError as exc:
             failures.add(str(exc))
-    selected = max(
-        choices,
-        default=None,
-        key=lambda g: min(sum(t["ports"].values()) for t in g["topology"].values()),
-    )
     publish(
         root / "facts" / "h100-probes" / f"{time.time_ns()}.json",
         dict(
@@ -396,7 +473,7 @@ def discover(task, root, *, exclude=()):
     )
     if not selected:
         raise GroupUnavailable(
-            "waiting for four idle, compatible H100 nodes; see facts/h100-probes"
+            f"waiting for {count} idle, compatible H100 nodes; see facts/h100-probes"
         )
     if not prior:
         publish(root / "h100-group.json", selected)

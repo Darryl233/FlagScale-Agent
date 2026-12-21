@@ -10,7 +10,7 @@ import yaml
 
 from .state import digest, encode, publish, read
 from .task import require
-from .verify import H100_BF16_TFLOPS, measurement_for
+from .verify import measurement_for
 
 
 def _check_comparisons(comparisons, runs):
@@ -110,7 +110,7 @@ def export(state, out: Path):
     sim = backend == "replay"
     label = {
         "replay": "SIMULATION / 离线回放",
-        "ascend_pair": "Ascend 910C",
+        "ascend_pair": state.task["cluster"].get("platform", "Ascend"),
         "h100_ssh": "NVIDIA H100",
     }[backend]
     metrics = dict(
@@ -171,10 +171,11 @@ def export(state, out: Path):
     if sim:
         lines.extend(["以下数据由合成样例产生，不能用于判断硬件性能。", ""])
     if backend == "h100_ssh":
-        metrics["bf16_peak_tflops_per_gpu"] = H100_BF16_TFLOPS
+        peak = state.task["cluster"]["bf16_peak_tflops_per_gpu"]
+        metrics["bf16_peak_tflops_per_gpu"] = peak
         lines.extend(
             [
-                f"MFU 按计时窗口内的 Megatron 单卡 TFLOP/s 均值除以 {H100_BF16_TFLOPS} 计算。",
+                f"MFU 按计时窗口内的 Megatron 单卡 TFLOP/s 均值除以 {peak} 计算。",
                 "",
             ]
         )

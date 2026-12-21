@@ -1,4 +1,4 @@
-"""Synthetic four-node Megatron transcripts. No hardware, SSH, or training imports."""
+"""Synthetic multi-node Megatron transcripts. No hardware, SSH, or training imports."""
 
 from __future__ import annotations
 
@@ -13,22 +13,29 @@ from training_rsi import layouts, verify
 from training_rsi.adapters import h100_training as training
 from training_rsi.state import digest
 
-INPUTS = "/public-nvme/flagscale/liyuzhuo/inputs"
-RUN = PurePosixPath("/public-nvme/flagscale/liyuzhuo/work/test")
+INPUTS = "/fixtures/inputs"
+RUN = PurePosixPath("/fixtures/work/test")
 
 
-def build(kind="screen_reference", recompute="full"):
+def build(kind="screen_reference", recompute="full", *, world=32, gpus=8, dense=False):
     task = dict(
         workload_id="workload",
         cluster=dict(
             backend="h100_ssh",
             inputs_dir=INPUTS,
-            world_size=32,
+            world_size=world,
+            gpus_per_node=gpus,
+            bf16_peak_tflops_per_gpu=989.4,
+            framework_root="/opt/FlagScale",
+            entry_module="flagscale.train.megatron.train_text",
             image_id="sha256:" + "a" * 64,
-            capacity_gib=[80] * 32,
+            capacity_gib=[80] * world,
         ),
         model=dict(
             precision="bf16",
+            enable_vision=False,
+            add_bias_linear=False,
+            attention_softmax_in_fp32=True,
             seq_length=32768,
             hidden_size=2048,
             num_layers=40,
@@ -36,15 +43,44 @@ def build(kind="screen_reference", recompute="full"):
             num_attention_heads=16,
             vocab_size=248320,
         ),
-        data=dict(manifest="blend.json"),
+        data=dict(
+            manifest="blend.json",
+            min_sources=2,
+            tokenizer_type="HFTokenizerFS",
+            reset_attention_mask=True,
+            reset_position_ids=True,
+            create_attention_mask_in_dataloader=False,
+        ),
         initial_state=dict(mode="init", seed=233),
-        update=dict(global_batch_size=256),
+        update=dict(
+            global_batch_size=256,
+            optimizer="adam",
+            lr=1e-5,
+            calculate_per_token_loss=True,
+            accumulate_allreduce_grads_in_fp32=True,
+            gradient_accumulation_fusion=False,
+        ),
         measurement=dict(
             warmup_updates=70, timed_updates=30, screen=dict(warmup_updates=1, timed_updates=2)
         ),
         numerics=dict(checks=[dict(metric="loss", atol=0.001, rtol=0.001)]),
     )
-    layout = layouts.check_layout(task, dict(tp=2, pp=1, cp=1, ep=4, etp=2, mbs=2))
+    if dense:
+        task["model"] = dict(
+            precision="bf16",
+            seq_length=32768,
+            num_layers=4,
+            hidden_size=64,
+            num_attention_heads=2,
+            ffn_hidden_size=128,
+            add_bias_linear=True,
+        )
+        task["data"] = dict(manifest="tokens.json", tokenizer_type="HFTokenizerFS")
+        task["update"] = dict(global_batch_size=256, optimizer="sgd", lr=1e-3)
+        task["cluster"].update(
+            framework_root="/srv/flag", entry_module="flagscale.train.megatron.train_dense"
+        )
+    layout = layouts.check_layout(task, dict(tp=2, pp=1, cp=1, ep=1 if dense else 4, etp=2, mbs=2))
     edits = dict(
         sequence_parallel=True,
         recompute=recompute,
@@ -58,9 +94,11 @@ def build(kind="screen_reference", recompute="full"):
         entry="entry-fingerprint",
         files={"tokenizer.json": "tokenizer-file"},
     )
+    if dense:
+        inventory["sources"] = [dict(prefix="single/data", weight=1)]
     group = dict(
-        devices=[f"GPU-{UUID(int=r)}" for r in range(32)],
-        nodes=[f"10.8.1.{i}" for i in range(1, 5)],
+        devices=[f"GPU-{UUID(int=r)}" for r in range(world)],
+        nodes=[f"192.0.2.{i}" for i in range(1, world // gpus + 1)],
         inventory=inventory,
     )
     window = (
@@ -70,7 +108,7 @@ def build(kind="screen_reference", recompute="full"):
     )
     order = dict(run_id=f"test-{kind}", kind=kind, devices=group["devices"], measurement=window)
     if kind == "profile":
-        order["capture"] = dict(global_ranks=[0, 8, 16, 24], skip_steps=1, steps=2)
+        order["capture"] = dict(global_ranks=list(range(0, world, gpus)), skip_steps=1, steps=2)
     return task, plan, order, group
 
 
@@ -98,6 +136,9 @@ def test_execution_options_and_immutable_workload():
     assert {
         "--bf16",
         "--disable-bias-linear",
+        "--no-gradient-accumulation-fusion",
+        "--no-enable-vision",
+        "--no-create-attention-mask-in-dataloader",
         "--reset-attention-mask",
         "--reset-position-ids",
         "--calculate-per-token-loss",
@@ -114,7 +155,7 @@ def test_execution_options_and_immutable_workload():
     assert spec["expected"]["data_path"] == args[args.index("--data-path") + 1 :]
     assert spec["expected"]["mock_data"] is False
     assert spec["expected"]["add_bias_linear"] is False
-    assert spec["control"]["entrypoint"] == training.ENTRY
+    assert spec["control"]["entrypoint"] == "/opt/FlagScale/flagscale/train/megatron/train_text.py"
     plan["layout"]["mbs"] = 1
     with pytest.raises(ValueError, match="plan changed"):
         training.command(task, plan, order, group["inventory"], RUN)
@@ -145,6 +186,52 @@ print(m['digest'](spec))
     assert hashes[0] == hashes[1]
 
 
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("cluster", "framework_root", "relative"),
+        ("cluster", "framework_root", "/root/../old"),
+        ("cluster", "framework_root", "/opt/flag:/old"),
+        ("cluster", "entry_module", "flagscale.train.megatron.training"),
+        ("cluster", "entry_module", "flagscale.train.megatron.train_text.py"),
+        ("cluster", "entry_module", "flagscale.train.megatron.train_text;id"),
+        ("cluster", "entry_module", "external.train"),
+        ("model", "num_layers", True),
+        ("model", "num_layers", "--load"),
+        ("model", "add_bias_linear", 1),
+        ("model", "enable_vision", True),
+        ("model", "tensor_model_parallel_size", 1),
+        ("model", "precision", "fp16"),
+        ("model", "mrope_section", [1, 2, "--load"]),
+        ("model", "position_embedding_type", "rope --load /old"),
+        ("update", "lr", "1e-4 --save"),
+        ("update", "optimizer", "adam --load"),
+        ("update", "load", "/history"),
+        ("data", "tokenizer_path", "/history"),
+        ("data", "tokenizer_type", "../custom"),
+        ("data", "manifest", "../old.json"),
+        ("data", "min_sources", 0),
+    ],
+)
+def test_reject_untrusted_workload_at_launch(section, key, value):
+    task, plan, order, group = build()
+    task[section][key] = value
+    with pytest.raises(ValueError):
+        training.validate_workload(task)
+    with pytest.raises(ValueError):
+        training.command(task, plan, order, group["inventory"], RUN)
+
+
+def test_fixed_entry_cannot_be_patched():
+    task, plan, order, group = build()
+    task["search"] = dict(
+        patches=dict(test=dict(module=task["cluster"]["entry_module"], patched_sha256="bad"))
+    )
+    plan = layouts.make_plan(task, plan["layout"], dict(plan["edits"], patch="test"))
+    with pytest.raises(ValueError, match="fixed training entry"):
+        training.command(task, plan, order, group["inventory"], RUN)
+
+
 @pytest.mark.parametrize("mode", ["none", "selective"])
 def test_no_incompatible_recompute_flags(mode):
     task, plan, order, group = build(recompute=mode)
@@ -154,7 +241,9 @@ def test_no_incompatible_recompute_flags(mode):
     assert ("--recompute-granularity" in args) == (mode == "selective")
 
 
-@pytest.mark.parametrize("bad", ["single", "duplicate", "absolute", "traversal", "zero", "nan"])
+@pytest.mark.parametrize(
+    "bad", ["single", "duplicate", "absolute", "traversal", "zero", "nan", "fragment"]
+)
 def test_blend_rejected_before_launch(bad):
     task, plan, order, group = build()
     inventory = group["inventory"]
@@ -167,6 +256,8 @@ def test_blend_rejected_before_launch(bad):
         inventory["tokenizer"] = "/tmp/tokenizer"
     elif bad == "traversal":
         sources[0]["prefix"] = "text/../../history"
+    elif bad == "fragment":
+        sources[0]["prefix"] = "data/part --load old"
     else:
         sources[1]["weight"] = 0 if bad == "zero" else float("nan")
     with pytest.raises(ValueError):
@@ -177,19 +268,18 @@ def sample(index):
     return dict(sample_id=f"sample-{index}", mask_id=f"mask-{index}", tokens=32768 - index % 5)
 
 
-def transcript(kind="screen_reference"):
-    task, plan, order, group = build(kind)
+def transcript(kind="screen_reference", *, world=32, gpus=8, dense=False):
+    task, plan, order, group = build(kind, world=world, gpus=gpus, dense=dense)
     spec = training.command(task, plan, order, group["inventory"], RUN)
     steps = 100 if kind == "reference" else 3
     records = []
-    for rank in range(32):
-        # Two TP replicas for every DP shard. Each of eight microbatches
-        # contributes two adjacent examples per shard, then advances by 32.
+    for rank in range(world):
+        # Two TP replicas for each DP shard at microbatch size two.
         dp = rank // 2
         batches = [
             [
-                sample(step * 256 + micro * 32 + dp * 2 + offset)
-                for micro in range(8)
+                sample(step * 256 + micro * world + dp * 2 + offset)
+                for micro in range(256 // world)
                 for offset in range(2)
             ]
             for step in range(steps)
@@ -197,12 +287,12 @@ def transcript(kind="screen_reference"):
         capture = rank in order.get("capture", {}).get("global_ranks", [])
         record = dict(
             rank=rank,
-            world=32,
+            world=world,
             dp_rank=dp,
-            host=group["nodes"][rank // 8],
-            device=rank % 8,
+            host=group["nodes"][rank // gpus],
+            device=rank % gpus,
             uuid=group["devices"][rank],
-            source={training.ENTRY: "entry-fingerprint"},
+            source={training.entrypoint(task): "entry-fingerprint"},
             tokenizer={"implementation": "HFTokenizerFS", "vocab_size": 248320, "eod": 248044},
             tokenizer_id="tokenizer-id",
             initial=f"initial-{rank}",
@@ -232,11 +322,11 @@ def transcript(kind="screen_reference"):
             node=i,
             code=0,
             lines=[],
-            records=records[8 * i : 8 * i + 8][::-1],
+            records=records[gpus * i : gpus * (i + 1)][::-1],
         )
-        for i in range(4)
+        for i in range(world // gpus)
     ]
-    results[3]["lines"] = [
+    results[-1]["lines"] = [
         f"[worker] iteration {i:6} /  {steps} | consumed samples: {256 * i} | "
         f"elapsed time per iteration (ms): {9000 if i == 1 else 1000}.0 | "
         "throughput per GPU (TFLOP/s/GPU): 112.7 | global batch size: 256 | "
@@ -266,6 +356,31 @@ def test_full_window_receipt_from_four_nodes():
     assert measured["mean_ms"] == pytest.approx(30031 / 30)
     tokens = sum(32768 - i % 5 for i in range(70 * 256, 100 * 256))
     assert measured["tokens_s"] == pytest.approx(tokens * 1000 / 30031)
+
+
+def test_dense_single_source_two_nodes_two_devices_each():
+    args = transcript(world=4, gpus=2, dense=True)
+    task, plan, order, group, spec, results = args
+    assert spec["control"]["entrypoint"] == "/srv/flag/flagscale/train/megatron/train_dense.py"
+    assert spec["control"]["entry_module"] == task["cluster"]["entry_module"]
+    assert spec["expected"]["data_path"] == ["1", INPUTS + "/single/data"]
+    assert spec["expected"]["add_bias_linear"] is True
+    assert "--ffn-hidden-size" in spec["args"]
+    assert not {
+        "--num-experts",
+        "--no-enable-vision",
+        "--disable-bias-linear",
+        "--reset-position-ids",
+        "--no-gradient-accumulation-fusion",
+    } & set(spec["args"])
+    receipt = training.normalize(*args)
+    assert len(receipt["devices"]) == 4 and len(receipt["updates"]) == 3
+    assert receipt["updates"][0]["sample_id"] == digest(
+        [sample(i)["sample_id"] for i in range(256)]
+    )
+    task["cluster"]["gpus_per_node"] = 3
+    with pytest.raises(ValueError, match="topology"):
+        training.normalize(*args)
 
 
 def test_profile_has_no_timing_result_and_needs_each_requested_rank():
@@ -329,7 +444,7 @@ def test_invalid_evidence_is_not_measurement(failure):
     elif failure == "tokenizer":
         rank["tokenizer_id"] = "other"
     elif failure == "entry":
-        rank["source"][training.ENTRY] = "other"
+        rank["source"][training.entrypoint(task)] = "other"
     elif failure == "consumed":
         rank["consumed"][1] = 0
     elif failure == "effective":

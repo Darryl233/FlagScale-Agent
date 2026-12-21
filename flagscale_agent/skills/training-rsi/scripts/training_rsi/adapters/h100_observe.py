@@ -13,6 +13,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import runpy
 import socket
 import sys
@@ -31,6 +32,29 @@ else:
 def check(ok, message):
     if not ok:
         raise RuntimeError(message)
+
+
+def training_entry(control):
+    """Recheck the actual mounted package before importing any training code."""
+    module = control["entry_module"]
+    root = Path(control["framework_root"])
+    check(
+        re.fullmatch(r"flagscale[.]train[.]megatron[.]train_[a-zA-Z0-9_]+", module)
+        and re.fullmatch(r"(?:/[a-zA-Z0-9_.-]+)+", control["framework_root"])
+        and root.resolve(strict=True) == root,
+        "invalid FlagScale module or root",
+    )
+    target = root.joinpath(*module.split(".")).with_suffix(".py")
+    check(
+        str(target) == control["entrypoint"]
+        and target.is_file()
+        and target.resolve(strict=True) == target,
+        "bad training entrypoint",
+    )
+    if "patch" in control:
+        patch = control["patch"]["module"]
+        check(patch != module and not module.startswith(patch + "."), "cannot patch training entry")
+    return root, module, target
 
 
 def sample_rows(batch, seq_length):
@@ -165,11 +189,21 @@ def install(frame, target, control, stack):
     props = device.get_device_properties(device.current_device())
     tokenizer = tokenizer_info(get_tokenizer())
     env = control.get("env", {})
-    for k in env:
-        check(
-            not any(s in k.upper() for s in ("KEY", "SECRET", "TOKEN", "AUTH", "PASSWORD")),
-            "private environment field",
-        )
+    # Standalone deployment: never turn the observer into an arbitrary getter
+    # for the container's environment. Mirror the supported execution controls.
+    check(
+        set(env)
+        <= {
+            "NCCL_IB_HCA",
+            "NCCL_PROTO",
+            "NCCL_MIN_NCHANNELS",
+            "NCCL_MAX_NCHANNELS",
+            "NCCL_IB_QPS_PER_CONNECTION",
+            "OMP_NUM_THREADS",
+            "CUDA_DEVICE_MAX_CONNECTIONS",
+        },
+        "unsupported environment field",
+    )
     rec = dict(
         rank=rank,
         world=world,
@@ -247,12 +281,7 @@ def install(frame, target, control, stack):
 def main():
     folder = Path(__file__).resolve().parent
     control = json.loads((folder / "control.json").read_text())
-    target = Path(control["entrypoint"])
-    check(
-        target.is_absolute() and target.is_file() and target.suffix == ".py",
-        "bad training entrypoint",
-    )
-    target = target.resolve()
+    root, module, target = training_entry(control)
     check(
         sys.getprofile() is None and "FLAGSCALE_PROFILE_ORIGINAL_ENTRYPOINT" not in os.environ,
         "profiling already active",
@@ -277,18 +306,16 @@ def main():
             stack.callback(sys.meta_path.remove, overlay)
         original = sys.path[:]
         stack.callback(sys.path.__setitem__, slice(None), original)
-        sys.path[:0] = [str(target.parent), str(target.parent.parent)]
+        sys.path[:0] = [str(root), str(target.parent.parent), str(target.parent)]
         stack.callback(sys.setprofile, None)
         sys.setprofile(attach)
         try:
-            if target.name == "train_qwen35.py":
-                sys.path.insert(0, str(target.parents[3]))
-                module = "flagscale.train.megatron.train_qwen35"
-                spec = importlib.util.find_spec(module)
-                check(spec and Path(spec.origin).resolve() == target, "wrong FlagScale entrypoint")
-                runpy.run_module(module, run_name="__main__", alter_sys=True)
-            else:
-                runpy.run_path(str(target), run_name="__main__")
+            spec = importlib.util.find_spec(module)
+            check(
+                spec and spec.origin and Path(spec.origin).resolve(strict=True) == target,
+                "wrong FlagScale entrypoint",
+            )
+            runpy.run_module(module, run_name="__main__", alter_sys=True)
         except SystemExit as exc:
             if exc.code not in (None, 0):
                 raise

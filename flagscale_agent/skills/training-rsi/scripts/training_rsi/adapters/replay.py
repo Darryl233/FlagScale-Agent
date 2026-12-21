@@ -10,17 +10,19 @@ def run(task, plan, order, work):
     layout = plan["layout"]
     m = measurement_for(task, order)
     rows = task["replay"]["cases"]
-    case = next(
-        (
-            c
-            for c in rows
-            if all(layout[k] == v for k, v in c["layout"].items())
-            and c.get("edits", {}) == plan["edits"]
-        ),
-        None,
-    )
-    if case is None:
+    matches = [
+        c
+        for c in rows
+        if all(layout[k] == v for k, v in c["layout"].items())
+        and c.get("edits", {}) == plan["edits"]
+    ]
+    if not matches:
         return dict(status="failed", reason="no_replay_case", device_seconds=0)
+    specificity = max(len(c["layout"]) for c in matches)
+    selected = [c for c in matches if len(c["layout"]) == specificity]
+    if len(selected) != 1:
+        return dict(status="failed", reason="ambiguous_replay_case", device_seconds=0)
+    case = selected[0]
     world = task["cluster"]["world_size"]
     base = dict(
         status="passed",

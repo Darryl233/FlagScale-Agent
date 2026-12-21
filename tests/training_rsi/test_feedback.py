@@ -10,7 +10,7 @@ from training_rsi.layouts import check_layout, make_plan
 from training_rsi.state import State
 from training_rsi.task import load_task
 
-EXAMPLE = Path(__file__).parents[2] / "flagscale_agent/skills/training-rsi/examples/task.yaml"
+EXAMPLE = Path(__file__).parent / "fixtures/replay.yaml"
 
 
 @pytest.fixture

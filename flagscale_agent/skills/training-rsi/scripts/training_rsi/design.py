@@ -84,13 +84,22 @@ def capture_scope(task, request):
     return dict(global_ranks=ranks, skip_steps=start, steps=count)
 
 
-def event_index(trace):
-    """Give the diagnosis worker bounded references, not entire remote CSVs."""
-    evidence = {str(e["id"]): e for e in trace.get("events", [])[:64]}
-    for profile in trace.get("summary", {}).get("profiles", [])[:32]:
-        for step in profile["steps"][:2]:
-            for i, op in enumerate(step.get("hotspots", [])[:3]):
-                key = f"rank-{profile['rank']}/step-{step['step']}/op-{i}"
+def event_index(trace, *, preview=False):
+    """Bound the snapshot, but allow citations from the complete published trace."""
+    events = trace.get("events", [])
+    evidence = {}
+    for event in events[:64] if preview else events:
+        key = str(event["id"])
+        require(key not in evidence, "duplicate event key")
+        evidence[key] = event
+    for profile in trace.get("summary", {}).get("profiles", []):
+        steps = profile["steps"]
+        for step in steps[:2] if preview else steps:
+            hotspots = step.get("hotspots", [])
+            for i, op in enumerate(hotspots[:3] if preview else hotspots):
+                device = f"/device-{step['device']}" if step.get("device") is not None else ""
+                key = f"rank-{profile['rank']}{device}/step-{step['step']}/op-{i}"
+                require(key not in evidence, "duplicate event key")
                 evidence[key] = {"name": op["name"], "ms": op["sum_ms"], "calls": op["calls"]}
     return evidence
 

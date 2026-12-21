@@ -14,7 +14,7 @@ from training_rsi.state import State, digest, publish, read
 from training_rsi.task import load_task
 from training_rsi.verify import compare, measurement_for, validate_run
 
-EXAMPLE = Path(__file__).parents[2] / "flagscale_agent/skills/training-rsi/examples/task.yaml"
+EXAMPLE = Path(__file__).parent / "fixtures/replay.yaml"
 
 
 @pytest.fixture
@@ -28,7 +28,9 @@ def task():
 
 @pytest.fixture
 def h100(task):
-    task["cluster"].update(backend="h100_ssh", world_size=32, capacity_gib=[80] * 32)
+    task["cluster"].update(
+        backend="h100_ssh", world_size=32, capacity_gib=[80] * 32, bf16_peak_tflops_per_gpu=989.4
+    )
     task["model"]["seq_length"] = 32768
     task["update"]["global_batch_size"] = 256
     task.pop("replay")
@@ -169,6 +171,7 @@ def test_h100_delivery_requires_fresh_winner(h100, plan, tmp_path, monkeypatch, 
 
 
 def test_h100_timing_and_reference(h100, plan):
+    h100["cluster"]["bf16_peak_tflops_per_gpu"] = 500.0
     short = receipt(h100, plan, "screen_reference")
     reference = receipt(h100, plan, "reference")
     validate_run(h100, plan, dict(kind="reference", run_id="reference"), reference, short)
@@ -181,7 +184,7 @@ def test_h100_timing_and_reference(h100, plan):
     assert result["mean_ms"] == 100  # continuous, drained elapsed time rather than per-step sum
     assert result["tokens_s"] == 10000
     assert result["tflops_per_gpu"] == 80.5
-    assert result["mfu_pct"] == pytest.approx(80.5 / 989.4 * 100)
+    assert result["mfu_pct"] == pytest.approx(80.5 / 500.0 * 100)
     with pytest.raises(ValueError, match="missing_reference"):
         validate_run(h100, plan, order, row)
     for kind in ("retest", "reproduce"):

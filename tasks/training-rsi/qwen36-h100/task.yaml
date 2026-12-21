@@ -1,16 +1,25 @@
 # Training constraints only. Supply an isolated container and read-only input manifest.
 schema_version: 1
 task_id: qwen36-text-h100
+guide: README.md
 cluster:
   backend: h100_ssh
   hosts: [10.8.1.105, 10.8.1.106, 10.8.1.155, 10.8.2.151, 10.8.1.137, 10.8.1.23, 10.8.1.40, 10.8.1.170]
   world_size: 32
+  gpus_per_node: 8
+  bf16_peak_tflops_per_gpu: 989.4
+  python: /root/miniconda3/envs/flagscale-train/bin/python
+  framework_root: /workspace/qwen3.5-122b-a10b/FlagScale
+  entry_module: flagscale.train.megatron.train_qwen35
   capacity_gib: 80
   image_id: sha256:5995116edabb11e35f6d60fb4978400b8d10a1a3d642744feeb983a929af5177
   container: liyuzhuo-trainingrsi-clean
   inputs_dir: /public-nvme/flagscale/liyuzhuo/training-rsi-inputs
   work_dir: /public-nvme/flagscale/liyuzhuo/training-rsi-clean
 model:
+  enable_vision: false
+  add_bias_linear: false
+  attention_softmax_in_fp32: true
   precision: bf16
   seq_length: 32768
   max_padding_length: 32768
@@ -50,9 +59,18 @@ model:
   vocab_size: 248320
   make_vocab_size_divisible_by: 64
   init_method_std: 0.006
-data: {manifest: blend.json}
+data:
+  manifest: blend.json
+  min_sources: 2
+  tokenizer_type: HFTokenizerFS
+  reset_position_ids: true
+  reset_attention_mask: true
+  create_attention_mask_in_dataloader: false
 initial_state: {mode: init, seed: 233}
 update:
+  calculate_per_token_loss: true
+  accumulate_allreduce_grads_in_fp32: true
+  gradient_accumulation_fusion: false
   global_batch_size: 256
   optimizer: adam
   lr: 1.0e-5
@@ -68,7 +86,10 @@ numerics:
   reference: trusted_entry
   checks:
     - {metric: loss, atol: 0.001, rtol: 0.001}
+search:
+  min_layouts: 2
 measurement:
+  smoke_updates: 3
   screen: {warmup_updates: 3, timed_updates: 5}
   warmup_updates: 70
   timed_updates: 30

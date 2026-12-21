@@ -7,6 +7,7 @@ import time
 from statistics import mean
 
 from . import design, hints, layouts, patches
+from .isolation import evidence_file, local_path
 from .runner import BudgetExhausted
 from .state import Conflict, digest, publish
 from .task import require
@@ -65,7 +66,8 @@ class AgentSearch:
         files = {}
 
         def expose(name, data):
-            path = state.root / "evidence" / name
+            boundary = state.root / "evidence"
+            path = local_path(boundary, boundary / name)
             if not path.exists():
                 publish(
                     path,
@@ -73,8 +75,14 @@ class AgentSearch:
                     if isinstance(data, str)
                     else json.dumps(data, ensure_ascii=False, indent=2),
                 )
+            elif isinstance(data, str):
+                # A resume must present the frozen guide, source and patch text.
+                if evidence_file(boundary, path).read_bytes() != data.encode("utf-8"):
+                    raise Conflict(f"frozen evidence changed: {name}")
             files[name] = str(path)
 
+        if "guide" in self.task:
+            expose("task/guide.md", self.task["guide"]["text"])
         sources = {**self.search.get("sources", {}), **self.search.get("editable_modules", {})}
         for module, spec in sources.items():
             expose("source/" + module, spec["text"])
@@ -146,6 +154,7 @@ class AgentSearch:
                 self.search,
                 "max_candidates",
                 "max_depth",
+                "min_layouts",
                 "max_layouts",
                 "max_decisions",
                 "estimate_s",
@@ -217,7 +226,7 @@ class AgentSearch:
             )
             view["formal_reference"] = state.get("refs", "formal_reference")
             view["feedback_to_review"] = state.rows("reviews")[-12:]
-        elif not self.baseline:
+        elif self.candidates and not self.baseline:
             view["layout_examples"] = [
                 select(layout, *layouts.FIELDS, "mbs") for layout in self.candidates[:16]
             ]
@@ -237,7 +246,7 @@ class AgentSearch:
                 require(run and run["plan_id"] == pid, "run and plan mismatch")
                 trace = run.get("trace", {})
                 view.update(
-                    evidence=design.event_index(trace),
+                    evidence=design.event_index(trace, preview=True),
                     suggestions=trace.get("opportunities", []),
                     measurement_request=trace.get("measurement_request"),
                 )
@@ -258,8 +267,8 @@ class AgentSearch:
         return answers
 
     def screen(self, requested):
-        if self.h100:
-            return self.screen_h100(requested)
+        if self.executor.worker.live:
+            return self.screen_live(requested)
         require(not self.baseline, "baseline already frozen")
         require(isinstance(requested, list) and requested, "provide at least one layout")
         require(self.candidates, "missing trusted reference layout")
@@ -289,7 +298,7 @@ class AgentSearch:
                 self.executor.reference = self.state.put("refs", "reference", result["run_id"])
         return dict(screened=results)
 
-    def screen_h100(self, requested):
+    def screen_live(self, requested):
         """The coordinator supplies the partitions, including the trusted short run."""
         require(isinstance(requested, list) and requested, "provide proposed layouts")
         existing = {p["plan_id"] for p in self.state.rows("plans") if not p["parent_plan_id"]}
@@ -304,6 +313,7 @@ class AgentSearch:
                     "screen requires an unpatched entry",
                 )
                 require(set(layouts.FIELDS) | {"mbs"} <= raw.keys(), "specify all axes and mbs")
+                require(self.h100 or not edits, "this backend screens layouts only")
                 layout = layouts.check_layout(self.task, raw)
                 plan = layouts.make_plan(self.task, layout, edits)
                 require(
@@ -334,16 +344,13 @@ class AgentSearch:
             for r in self.state.rows("experiments")
             if r["kind"] in ("smoke", "screen", "screen_reference")
         }
-        return (
-            len(
-                {
-                    digest(self.plan(pid)["layout"])
-                    for pid in attempted
-                    if not self.plan(pid)["parent_plan_id"]
-                }
-            )
-            >= 2
-        )
+        return len(
+            {
+                digest(self.plan(pid)["layout"])
+                for pid in attempted
+                if not self.plan(pid)["parent_plan_id"]
+            }
+        ) >= self.search.get("min_layouts", 1)
 
     def lock_baseline(self):
         if self.baseline:
@@ -353,7 +360,7 @@ class AgentSearch:
             key=lambda r: r["mean_ms"],
         )
         require(rows, "no valid screen measurements")
-        if self.h100:
+        if self.executor.worker.live:
             require(
                 self.diverse_screen(), "try different work partitions before selecting a baseline"
             )
@@ -556,7 +563,7 @@ class AgentSearch:
         # A newly screened branch already has an independent, unprofiled trial.
         # Let the coordinator challenge the incumbent without inventing an edit.
         branch = (
-            self.h100
+            self.executor.worker.live
             and not plan["parent_plan_id"]
             and pid != self.baseline
             and operation == "retest"
@@ -632,7 +639,7 @@ class AgentSearch:
     def finish(self):
         if not self.baseline:
             if not self.executor.reference or (
-                self.h100
+                self.executor.worker.live
                 and (
                     not self.diverse_screen()
                     or not any(

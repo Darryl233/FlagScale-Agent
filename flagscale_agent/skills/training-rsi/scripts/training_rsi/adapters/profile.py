@@ -58,6 +58,17 @@ def summarize_rank(folder, rank, steps):
             stat["ns"] += duration
 
     require(intervals, f"missing profile step for rank {rank}")
+    # Some profiler versions omit step labels altogether. Preserve the
+    # unassigned hotspots, but never report those exports as step-verified.
+    step_ids = {step for step, _ in intervals if step != "unassigned"}
+    if step_ids:
+        require(len(step_ids) == steps, f"incomplete kernel steps for rank {rank}")
+        if all(step.isdecimal() for step in step_ids):
+            ids = sorted(map(int, step_ids))
+            require(
+                ids == list(range(ids[0], ids[0] + steps)),
+                f"nonconsecutive kernel steps for rank {rank}",
+            )
     records = []
     for (step, device), spans in sorted(intervals.items()):
         spans.sort()
@@ -80,4 +91,4 @@ def summarize_rank(folder, rank, steps):
                 hotspots=top,
             )
         )
-    return dict(rank=rank, source=str(source), steps=records)
+    return dict(rank=rank, source=str(source), steps=records, step_ids_verified=bool(step_ids))

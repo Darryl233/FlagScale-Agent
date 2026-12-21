@@ -22,7 +22,7 @@ def test_skill_loads_and_role_isolation():
         system, task = agent.messages(view)
         assert system["role"] == "system" and task["role"] == "user"
         assert view["knowledge"] not in system["content"]
-        assert json.loads(task["content"]) == view
+        assert json.loads(task["content"]) == dict(view, files={agent.TOOL_GUIDE: agent.TOOL_GUIDE})
         prompt = (agent.SKILL / "system_prompts" / f"{role}.md").read_text().strip()
         assert system["content"] == common + "\n\n" + prompt
         assert system["content"].count("[TASK_COMPLETE]") == 1
@@ -37,16 +37,8 @@ def test_skill_loads_and_role_isolation():
         agent.messages(dict(role="../../SKILL"))
 
 
-@pytest.mark.parametrize(
-    "backend,guide",
-    [
-        ("h100_ssh", "references/h100.md"),
-        ("ascend_pair", "references/experiments.md"),
-        ("replay", "references/experiments.md"),
-    ],
-)
-def test_platform_guide_loaded_only_on_request(tmp_path, monkeypatch, backend, guide):
-    # Neither composing a request nor versioning its prompt may open a guide.
+@pytest.mark.parametrize("backend", ["h100_ssh", "ascend_pair", "replay"])
+def test_only_generic_tools_advertised_without_reading_a_task(tmp_path, monkeypatch, backend):
     prompts = tmp_path / "system_prompts"
     prompts.mkdir()
     (prompts / "common.md").write_text("common")
@@ -56,22 +48,13 @@ def test_platform_guide_loaded_only_on_request(tmp_path, monkeypatch, backend, g
     before = agent.prompt_versions("coordinator")
     system, task = agent.messages(view)
     assert system["content"] == "common\n\nonly coordinator"
-    assert json.loads(task["content"]) == dict(view, files={guide: guide})
+    assert json.loads(task["content"]) == dict(
+        view, files={"references/tools.md": "references/tools.md"}
+    )
     (tmp_path / "references").mkdir()
-    for name in set(agent.TASK_GUIDES.values()):
-        (tmp_path / name).write_text(f"optional data for {name}")
+    (tmp_path / agent.TOOL_GUIDE).write_text("generic help")
     assert agent.prompt_versions("coordinator") == before
     assert agent.messages(view) == [system, task]
-    tools = agent.role_registry(SkillManager([]), agent.task_guide(view), {})
-    for name in set(agent.TASK_GUIDES.values()):
-        result = tools.execute("read_file", path=name)
-        if name == guide:
-            assert f"optional data for {name}" in result
-        else:
-            assert result.startswith("ERROR")
-    assert tools.execute("read_file", path="references/../system_prompts/common.md").startswith(
-        "ERROR"
-    )
 
 
 def test_dispatch(tmp_path, monkeypatch):

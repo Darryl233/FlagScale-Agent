@@ -35,11 +35,7 @@ def test_overlay_module_and_bundle(tmp_path, monkeypatch):
     finally:
         sys.modules.pop(module, None)
     assert target.read_text() == original
-    task = yaml.safe_load(
-        (
-            Path(__file__).parents[2] / "flagscale_agent/skills/training-rsi/examples/task.yaml"
-        ).read_text()
-    )
+    task = yaml.safe_load((Path(__file__).parent / "fixtures/replay.yaml").read_text())
     task["replay"]["cases"][0]["trace"] = {"opportunities": []}
     task["replay"]["cases"][-1]["edits"] = {"patch": "fusion"}
     task["search"]["patches"] = {"fusion": spec}

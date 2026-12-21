@@ -1,4 +1,4 @@
-"""Adapter for the existing run_from_master.py contract on paired 910C containers."""
+"""Adapter for the run_from_master.py contract on paired Ascend containers."""
 
 from __future__ import annotations
 
@@ -48,19 +48,32 @@ def discover(task):
         peer=peer,
         files=dict(zip(map(str, paths), files)),
         launcher_hash=file_hash(launcher),
-        world_size=32,
+        world_size=task["cluster"]["world_size"],
         backend="ascend_pair",
     )
 
 
-def device_seconds(work, duration):
+def device_seconds(work, duration, world):
     # The launcher's fresh run directory appears after its idle wait.
     starts = [
         f for f in (work / "job/runs").glob("*/input.yaml") if "-dryrun-" not in f.parent.name
     ]
     if not starts:
         return 0.0
-    return 32 * max(0, min(duration, time.time() - starts[0].stat().st_mtime))
+    return world * max(0, min(duration, time.time() - starts[0].stat().st_mtime))
+
+
+def rank_records(task, work):
+    """The paired launcher assigns each node a contiguous half of the ranks."""
+    cluster = task["cluster"]
+    world = cluster["world_size"]
+    records = []
+    for rank in range(world):
+        path = work / f"rank_{rank}.json"
+        if rank >= world // 2:
+            publish(path, invoke(cluster["launcher"], "peer", "--", "cat", path))
+        records.append(read(path))
+    return records
 
 
 def sample_digest(records, layout, index):
@@ -85,13 +98,14 @@ def sample_digest(records, layout, index):
 
 
 def normalize(task, plan, order, records, validation):
+    world = task["cluster"]["world_size"]
     require(
         validation["status"] == "passed"
         and not validation.get("errors")
-        and validation["worker_count"] == 32,
+        and validation["worker_count"] == world,
         "training validator rejected the run",
     )
-    require([r["rank"] for r in records] == list(range(32)), "missing or duplicate rank")
+    require([r["rank"] for r in records] == list(range(world)), "missing or duplicate rank")
     layout = plan["layout"]
     model = plan["config"]["train"]["model"]
     mode = model.get("recompute", {}).get("recompute_granularity")
@@ -118,7 +132,7 @@ def normalize(task, plan, order, records, validation):
         if "patch" in plan["edits"]:
             patch = task["search"]["patches"][plan["edits"]["patch"]]
             require(r["loaded_sha256"] == patch["patched_sha256"], "patch not loaded")
-        require(r["world"] == 32 and r["profiler"] is False, "world or profiler mismatch")
+        require(r["world"] == world and r["profiler"] is False, "world or profiler mismatch")
         actual = r["effective"]
         for key, value in expected.items():
             require(actual[key] == value, f"rank {r['rank']} did not apply {key}")
@@ -196,22 +210,28 @@ def collect_trace(task, plan, order, folder):
         ranks=ranks,
         profiles=[summarize_rank(folder, rank, capture["steps"]) for rank in ranks],
     )
-    trace = {"summary": summary, "opportunities": []}
+    trace = {"summary": summary}
     if (folder / "evidence.json").is_file():
-        trace.update(read(folder / "evidence.json"))
-    elif (
-        plan["config"]["train"]["model"].get("recompute", {}).get("recompute_granularity") == "full"
-    ):
-        trace["opportunities"].append(
-            dict(
-                name="selective",
-                type="compute",
-                level="model",
-                source="train.model.recompute + profile/summary.json",
-                observation="Full checkpointing configured. Test selective recomputation against this layout.",
-                edits={"recompute": "selective"},
-                extra_gib=task["search"].get("selective_extra_gib"),
+        evidence = read(folder / "evidence.json")
+        require(isinstance(evidence, dict), "invalid profile evidence")
+        for key in ("events", "allocations"):
+            if key in evidence:
+                require(isinstance(evidence[key], list), f"invalid profile {key}")
+                trace[key] = evidence[key]
+    if "patch" in plan["edits"]:
+        patch = task["search"]["patches"][plan["edits"]["patch"]]
+        records = rank_records(task, folder.parent)
+        for rank, record in enumerate(records):
+            require(
+                record.get("rank") == rank
+                and record.get("world") == task["cluster"]["world_size"]
+                and record.get("run_id") == order["run_id"]
+                and record.get("profiler") is True
+                and record.get("loaded_sha256") == patch["patched_sha256"],
+                f"missing profile patch proof on rank {rank}",
             )
+        trace["patch"] = dict(
+            module=patch["module"], loaded_sha256=[r["loaded_sha256"] for r in records]
         )
     publish(folder / "summary.json", summary)
     return dict(
@@ -260,6 +280,7 @@ def run(task, plan, order, work):
         invoke(launcher, "peer", "--", "mkdir", "-p", str(work))
         invoke(launcher, "push", observer, observer)
         control = dict(
+            run_id=order["run_id"],
             entrypoint=exp["task"]["entrypoint"],
             warmup=m["warmup_updates"],
             count=count,
@@ -278,7 +299,8 @@ def run(task, plan, order, work):
         ).decode()
         exp["task"]["entrypoint"] = str(observer)
         if not profile:
-            command += ["smoke"] if smoke else ["bench", "--iters", str(count)]
+            # The launcher's smoke subcommand always executes three updates.
+            command += ["smoke"] if smoke and count == 3 else ["bench", "--iters", str(count)]
     config = work / "train.yaml"
     publish(config, yaml.safe_dump(cfg, sort_keys=False))
     opts = ["--config", str(config), "--work-dir", str(work / "job")]
@@ -318,10 +340,4 @@ def run(task, plan, order, work):
     dirs = list((work / "job/runs").glob("*/validation.json"))
     require(len(dirs) == 1, "expected one training validation")
     require(load_yaml(dirs[0].parent / "input.yaml") == cfg, "launcher input mismatch")
-    records = []
-    for rank in range(32):
-        path = work / f"rank_{rank}.json"
-        if rank >= 16:
-            publish(path, invoke(launcher, "peer", "--", "cat", path))
-        records.append(read(path))
-    return normalize(task, plan, order, records, read(dirs[0]))
+    return normalize(task, plan, order, rank_records(task, work), read(dirs[0]))

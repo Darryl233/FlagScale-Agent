@@ -14,9 +14,7 @@ from training_rsi.state import Conflict, State, publish, read
 from training_rsi.task import load_task
 from training_rsi.verify import validate_run
 
-EXAMPLE = (
-    Path(__file__).resolve().parents[2] / "flagscale_agent/skills/training-rsi/examples/task.yaml"
-)
+EXAMPLE = Path(__file__).parent / "fixtures/replay.yaml"
 
 
 @pytest.fixture

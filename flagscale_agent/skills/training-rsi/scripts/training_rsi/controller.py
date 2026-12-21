@@ -56,7 +56,7 @@ class Controller:
         return self.worker.execute(plan, kind, key, reference, **kw)
 
     def formal_reference(self, reserve=0):
-        """A short numerical trace never stands in for the 100-update reference."""
+        """A short numerical trace cannot substitute for a full reference."""
         rid = self.state.get("refs", "formal_reference")
         if rid:
             return rid
@@ -77,6 +77,7 @@ class Controller:
     def h100_facts(self):
         from .adapters import h100_pool, h100_ssh
 
+        h100_pool.validate_cluster(self.task["cluster"])
         if not self.state.get("refs", "experiment_id"):
             self.state.put("refs", "experiment_id", uuid.uuid4().hex)
         # On recovery a busy group may be our own already submitted job.

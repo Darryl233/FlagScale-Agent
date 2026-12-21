@@ -17,7 +17,8 @@ def fingerprint(path):
 
 def write(path, obj):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(obj, allow_nan=False))
+    with tmp.open("x") as stream:
+        json.dump(obj, stream, allow_nan=False)
     tmp.replace(path)
 
 
@@ -36,9 +37,27 @@ def inside(root, name):
 
 def inputs(req):
     root = Path(req["inputs"])
+    framework = Path(req["framework_root"])
+    entry = Path(req["entrypoint"])
+    if (
+        not root.is_absolute()
+        or root.resolve() != root
+        or not framework.is_absolute()
+        or framework.resolve() != framework
+        or not entry.is_relative_to(framework)
+        or entry.resolve() != entry
+        or not entry.is_file()
+    ):
+        raise ValueError("input or entrypoint outside the authorized roots")
     blend = json.loads(inside(root, req["manifest"]).read_text())
     sources = blend["sources"]
-    if blend.get("complete") is not True or len(sources) < 2:
+    minimum = req.get("min_sources", 1)
+    if (
+        type(minimum) is not int
+        or minimum < 1
+        or blend.get("complete") is not True
+        or len(sources) < minimum
+    ):
         raise ValueError("complete mixed corpus manifest required")
     tokenizer = inside(root, blend["tokenizer"])
     files = {
@@ -48,7 +67,7 @@ def inputs(req):
     config = json.loads((tokenizer / "config.json").read_text())
     model = config.get("text_config", config)
     for field in ("hidden_size", "num_attention_heads", "num_experts", "vocab_size"):
-        if model[field] != req["model"][field]:
+        if field in req["model"] and model.get(field) != req["model"][field]:
             raise ValueError("model definition mismatch: " + field)
     if model["num_hidden_layers"] != req["model"]["num_layers"]:
         raise ValueError("model layer count mismatch")
@@ -66,7 +85,7 @@ def inputs(req):
         sources=data,
         tokenizer=blend["tokenizer"],
         files=files,
-        entry=fingerprint(Path(req["entrypoint"])),
+        entry=fingerprint(entry),
         manifest=fingerprint(root / req["manifest"]),
     )
 
@@ -80,11 +99,13 @@ def proc_start(pid):
 
 
 def node_status(folder, ticket):
-    if (folder / "exit.json").exists():
-        result = json.loads((folder / "exit.json").read_text())
+    terminal = inside(folder, "exit.json")
+    handle_path = inside(folder, "handle.json")
+    if terminal.exists():
+        result = json.loads(terminal.read_text())
         if result["ticket"] != ticket:
             raise ValueError("mismatched run ticket")
-        handle = json.loads((folder / "handle.json").read_text())
+        handle = json.loads(handle_path.read_text())
         if any(
             handle[k] != result[k]
             for k in (
@@ -103,8 +124,8 @@ def node_status(folder, ticket):
         if proc_start(result["pid"]) == result["start"]:
             return {"status": "running"}
         return result
-    if (folder / "handle.json").is_file():
-        info = json.loads((folder / "handle.json").read_text())
+    if handle_path.is_file():
+        info = json.loads(handle_path.read_text())
         if info["ticket"] == ticket and proc_start(info["pid"]) == info["start"]:
             return dict(info, status="running")
     return {"status": "unknown"}
@@ -132,28 +153,38 @@ def serve(req):
         return inputs(req)
     base = Path(req["base"])
     ticket = req["ticket"]
-    if base.resolve() != base:
-        raise ValueError("unexpected shared path")
+    if not ticket or base.resolve() != base or base.parent.parent != Path(req["work_dir"]):
+        raise ValueError("job outside assigned workspace")
+    workspace(req["work_dir"], req["origin_id"], claim=operation == "prepare")
+    ready = inside(base, "ready")
     if operation == "prepare":
-        # No launch is possible until the four nodes can see the same marker.
-        if base.parent.parent != Path(req["work_dir"]):
-            raise ValueError("job outside assigned workspace")
-        workspace(req["work_dir"], req["origin_id"], claim=True)
+        # No launch is possible until the whole group can see the same marker.
         base.mkdir(parents=True, exist_ok=True)
-        if (base / "ready").is_file():
-            if (base / "ready").read_text() != ticket:
+        if ready.is_file():
+            if ready.read_text() != ticket:
                 raise ValueError("foreign experiment")
             return {"ticket": ticket}
         for name, content in req["files"].items():
             inside(base, name).write_text(content)
         with socket.socket() as sock:
             sock.bind((req["master"], req["port"]))
-        (base / "ready").write_text(ticket)
+        with ready.open("x") as marker:
+            marker.write(ticket)
         return {"ticket": ticket}
-    if (base / "ready").read_text() != ticket:
+    if ready.read_text() != ticket:
         raise ValueError("shared path or ticket mismatch")
     node = req["node"]
-    folder = base / f"node{node}"
+    width, world = req["gpus_per_node"], req["world_size"]
+    if (
+        type(node) is not int
+        or type(width) is not int
+        or type(world) is not int
+        or width < 1
+        or world % width
+        or not 0 <= node < world // width
+    ):
+        raise ValueError("unexpected node index or device count")
+    folder = inside(base, f"node{node}")
     if operation == "check":
         if inputs(req) != req["inventory"]:
             raise ValueError("frozen input changed")
@@ -183,7 +214,7 @@ def serve(req):
         if status["status"] != "finished":
             raise ValueError("not terminal")
         lines, errors = [], []
-        with (folder / "torchrun.log").open("rb") as f:
+        with inside(folder, "torchrun.log").open("rb") as f:
             for s in f:
                 if b"elapsed time per iteration" in s:
                     lines.append(s.decode(errors="replace").strip())
@@ -192,9 +223,9 @@ def serve(req):
                 elif len(errors) < 3 and (b"Error:" in s or b"Exception:" in s):
                     errors.append(s[:320].decode(errors="replace").strip())
         records = [
-            json.loads(p.read_text())
+            json.loads(inside(base, p.name).read_text())
             for p in sorted(base.glob("rank_*.json"))
-            if int(p.stem.split("_")[-1]) // 8 == node
+            if int(p.stem.split("_")[-1]) // width == node
         ]
         return dict(status, lines=lines, errors=errors, records=records)
     raise ValueError("invalid node operation")
@@ -203,7 +234,19 @@ def serve(req):
 def supervise(node):
     root = Path(__file__).parent
     job = json.loads((root / "launch.json").read_text())
-    hosts = [l.split()[0] for l in (root / "hostfile").read_text().splitlines()]
+    width = job["gpus_per_node"]
+    slots = [line.split() for line in inside(root, "hostfile").read_text().splitlines()]
+    if (
+        type(width) is not int
+        or width < 1
+        or len(slots) * width != job["world_size"]
+        or not 0 <= node < len(slots)
+        or any(len(row) != 2 or row[1] != f"slots={width}" for row in slots)
+    ):
+        raise ValueError("hostfile does not match the launch geometry")
+    hosts = [row[0] for row in slots]
+    if len(set(hosts)) != len(hosts):
+        raise ValueError("duplicate host in launch geometry")
     folder = root / f"node{node}"
     handle = dict(
         pid=os.getpid(),
@@ -234,7 +277,7 @@ def supervise(node):
         "--node-rank",
         str(node),
         "--nproc-per-node",
-        "8",
+        str(width),
         "--max-restarts",
         "0",
         "--rdzv-backend",

@@ -1,10 +1,38 @@
-# 从 Mac 执行 H100 实验
+# TrainingRSI 任务 · Qwen3.6-35B-A3B 长序列训练
 
-[任务书](../examples/qwen36-35b-a3b-h100-32k.md)描述目标和授权范围，[YAML](../examples/h100_ssh.yaml)是程序输入。以下命令从 FlagScale-Agent 仓库根目录开始，在已安装本项目的 Python 环境中执行。使用已配置的模型服务。Mac 需要能按 IP 免交互登录候选宿主机，SSH 使用已有配置和可信主机记录。
+在 8 台候选机中动态选择 4 台可用整机，用 32 张 H100 优化纯文本训练，目标是缩短完成一次全局参数更新的稳态用时。用 [TrainingRSI](../../../flagscale_agent/skills/training-rsi/SKILL.md) 执行[机器可读任务书](task.yaml)。独立冷启动，不读取既往会话、实验日志、配置、脚本或报告。
+
+## 初始环境和资源
+
+| 项目 | 条件 |
+|---|---|
+| 调度端 | 用户的 Mac，已配置 FlagScale-Agent 模型服务、宿主机 SSH 及主机身份校验。仅由 Skill 内的 H100 执行程序通过 SSH 和 Docker 提交与查询。 |
+| 候选机器 | `10.8.1.105`、`10.8.1.106`、`10.8.1.155`、`10.8.2.151`、`10.8.1.137`、`10.8.1.23`、`10.8.1.40`、`10.8.1.170` |
+| 设备 | 每台 8 张 NVIDIA H100 80GB。运行前重新探测，按四机整组分配，同组完成基线、候选和配对验证。不足四台暂停，不抢占设备。 |
+| 基础镜像 | `flagscale/qwen-122b:20261202-h100-ssh`，镜像 ID 以 YAML 为准。使用镜像内的 `flagscale-train` 环境和 FlagScale 的 Megatron 训练入口。 |
+| 隔离容器 | 预期名称 `liyuzhuo-trainingrsi-clean`，以预检结果为准。需要独立部署，禁止复用挂载完整历史目录的容器。 |
+| 共享存储 | 只读输入 `/public-nvme/flagscale/liyuzhuo/training-rsi-inputs`，本轮专用读写目录 `/public-nvme/flagscale/liyuzhuo/training-rsi-clean`。不得访问其他用户目录或干预已有作业。 |
+
+## 训练任务
+
+| 条件 | 要求 |
+|---|---|
+| 模型 | Qwen3.6-35B-A3B，纯文本因果语言建模。40 层，隐藏维度 2048，Gated DeltaNet 与 Attention 按 3∶1 周期排列，MoE 共 256 个专家，每个 token 选 8 个。完整架构以模型目录中的定义为准。 |
+| 模型与分词器 | 使用已授权的 Qwen3.6-35B-A3B 模型定义和对应的 HFTokenizerFS，词表大小 248320。 |
+| 训练数据 | 使用已授权的 Qwen36 多源混合语料及完整的数据源和权重清单，按文档边界重置位置编号和注意力掩码，固定样本顺序和损失掩码。 |
+| 初始状态 | 随机初始化，种子 233，初始化标准差 0.006，不加载检查点。各次对照使用相同的初始参数和数据起点。 |
+| 每次更新 | 序列长度 32,768，全局 batch 为 256 条序列，合计 8,388,608 个 token 位置。按实际参与损失计算的有效 token 归一化，保持每次更新的样本和有效 token 一致。 |
+| 精度 | BF16 训练，注意力 softmax、MoE 路由和梯度归约累积使用 FP32。 |
+| 训练损失 | 保持语言模型损失及 MoE 全局负载均衡辅助损失（`global_aux_loss`），辅助损失系数为 0.001。 |
+| 优化器 | Adam，学习率恒定为 1e-5，β₁ 为 0.9，β₂ 为 0.95，ε 为 1e-8，权重衰减 0.1，梯度裁剪阈值 1.0，损失缩放 1.0。 |
+
+## 执行边界
+
+从 Mac 发起预检，缺少授权资源、模型、分词器或完整混合清单时报告缺项。禁止缩小任务、切换到单源或模拟数据、借用其他人的目录或抢占设备。当前没有授权修改训练代码。独立实验不得复用历史输出。
 
 ## 首次使用
 
-1. 核实八台候选机中允许使用的机器和外部预留。`cluster.hosts` 只列有使用权的节点，接受 4–8 个不同的 IPv4 地址。当前适配器没有接入集群调度器，空闲检测和同一 Mac 用户的互斥锁无法代表外部授权。
+1. 核实八台候选机中允许使用的机器和外部预留。`cluster.hosts` 只列有使用权的节点，本次从表中的八台机器选择四台。当前适配器没有接入集群调度器，空闲检测和同一 Mac 用户的互斥锁无法代表外部授权。
 2. 各候选机需要预先部署同名非特权容器，镜像摘要见任务书。容器内应能绑定本机 IP，使用 GPU、NVLink 和 RDMA，并能在选定的四机间建立训练连接。期望镜像内有 `/root/miniconda3/envs/flagscale-train/bin/python` 与 `/workspace/qwen3.5-122b-a10b/FlagScale/flagscale/train/megatron/train_qwen35.py`，支持任务所需的 HFTokenizerFS 和纯文本训练。启动程序不会创建、重启或清理容器。
 3. 仅绑定 `/public-nvme/flagscale/liyuzhuo` 下授权的两个共享子目录，宿主机和容器内使用相同绝对路径。`cluster.inputs_dir` 只读，`cluster.work_dir` 可写。每次独立实验使用新建的空工作目录和专属容器，跨机器看到同一份文件。禁止挂载父目录、历史输出、SSH 凭据或 Docker 套接字。每次运行有独立的 `<experiment_id>/<run_id>/` 目录。同一实验恢复时保留这些目录。
 4. 输入根目录包含 `blend.json`、模型与分词器目录、已授权的完整语料。清单由数据提供者确认，程序核对声明和可读性，不能从文件名推断语料是否完整。下例只说明字段，路径和权重必须替换为真实清单的全部条目。
@@ -22,13 +50,9 @@
 
 路径以输入根为基准，不接受链接或向上跳转。每个前缀应有非空的 `.bin` 和 `.idx` 文件。模型目录要有 `config.json`、`tokenizer.json` 和 `tokenizer_config.json`。预检核对清单、模型关键维度、分词器文件与训练入口摘要，以及数据文件大小和修改时间。缺少输入时，按预检报错补齐授权清单中的文件。
 
-## 任务配置
+## 初筛和执行参数
 
-- `cluster.backend` 为 `h100_ssh`，`world_size` 为 32。训练任务使用 BF16、序列长度 32768、全局批量 256 和 `initial_state.mode: init`。`data` 仅指定 `manifest`。不支持 `mock_data`、`replay`、训练模板或 `search.layouts`。
-- 可按资源上限设置 `budget.max_runs`、`budget.device_hours`、`budget.wall_minutes`。部署时按实际耗时设置 `search.estimate_s`。`search.timeout_s` 默认 21600 秒，表示单次查询等待上限，超时不会终止远端训练。
-- 示例没有授权源码修改。`search.sources` 声明只读源码。`search.editable_modules` 和 `search.patches` 只适用于受信任的隔离容器，需提供任务文件目录内的已审核 Python 文件和逐卡显存开销上界。改动在独立副本中执行，按原始及修改后摘要核对。字段格式见[通用实验参数](experiments.md#源码与外部知识接入)。
-
-## 后端参数速查
+初筛至少尝试两种不同工作划分。任务没有给定初始布局或性能结果。按实际预算设置 `budget.max_runs`、`budget.device_hours`、`budget.wall_minutes` 和单次耗时估计 `search.estimate_s`。`search.timeout_s` 的默认值为 21,600 秒，达到查询上限不会终止远端训练。
 
 `edits` 为对象。执行选项的键以 `execution_options` 为准，枚举和环境变量均为字符串，开关用布尔值 `true` 或 `false`。可选的 `patch` 为已授权的补丁名称，初筛不支持补丁。
 
@@ -51,9 +75,12 @@
 
 ## 预检和启动
 
+以下命令从 FlagScale-Agent 仓库根目录开始，在已安装本项目的 Python 环境执行。Mac 需要能按 IP 免交互登录宿主机，并保留主机身份校验。独立设置 `TRAINING_RSI_STORAGE_ROOT`，任务 YAML 不能扩大该授权。恢复或独立复跑时也要在同一终端保留此变量。新开终端需恢复本次 `root` 和授权变量，再进入 Skill 目录。
+
 ```bash
+task="$PWD/tasks/training-rsi/qwen36-h100/task.yaml"
+export TRAINING_RSI_STORAGE_ROOT=/public-nvme/flagscale/liyuzhuo
 cd flagscale_agent/skills/training-rsi
-task="$PWD/examples/h100_ssh.yaml"
 root=$(mktemp -d "$HOME/training-rsi.XXXXXXXX")
 printf '实验目录 %s\n' "$root"
 python scripts/run.py preflight "$task" --root "$root/probe" &&
@@ -97,7 +124,7 @@ python scripts/run.py export "$root/search" --out "$root/delivery"
 cat "$root/delivery/comparison/summary.md"
 ```
 
-需要再次从交付包独立启动真实训练时，确认原设备组可用并保留卡时。仅在交付包包含 `reproduce/` 时运行以下命令。独立复跑本身不产生提速结论。
+需要再次从交付包独立启动真实训练时，确认原设备组可用并保留卡时。仅在交付包包含 `reproduce/` 时运行以下命令。独立复跑本身不产生提速结论。通用参数和结果文件见[工具说明](../../../flagscale_agent/skills/training-rsi/references/tools.md)。
 
 ```bash
 python scripts/run.py reproduce "$root/delivery/reproduce" --root "$root/recheck"

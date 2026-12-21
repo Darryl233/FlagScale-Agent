@@ -2,6 +2,7 @@
 # Set actual capacity, tolerances, and activation bounds before using it.
 schema_version: 1
 task_id: qwen36-pilot
+guide: README.md
 model: {seq_length: 16384, precision: bf16, num_layers: 40, num_experts: 256}
 data: {mock_data: true, num_workers: 0}
 update: {global_batch_size: 32}
@@ -12,6 +13,7 @@ numerics:
     - {metric: loss, atol: 0.001, rtol: 0.001}
 cluster:
   backend: ascend_pair
+  platform: Ascend 910C
   launcher: /root/flagscale-experiment/run_from_master.py
   world_size: 32
   capacity_gib: 64

@@ -104,24 +104,10 @@ def check_layout(task, raw):
 
 
 def initial_layouts(task):
-    if task["cluster"]["backend"] == "h100_ssh":
+    """Only a synthetic replay fixture supplies a predetermined set of cases."""
+    if task["cluster"]["backend"] != "replay":
         return []
-    system = task.get("template", {}).get("train", {}).get("system", {})
-    default = {k: system.get(v, 1) for k, v in FIELDS.items()}
-    default["mbs"] = (
-        task.get("template", {}).get("train", {}).get("model", {}).get("micro_batch_size", 1)
-    )
-    search = task["search"]
-    if "layouts" in search:
-        return search["layouts"]
-    # Keep a same-partition alternative for validators without a canonical
-    # cross-layout fingerprint and cover a different split in the first batch.
-    layouts = [default, dict(default, mbs=2 if default["mbs"] == 1 else 1)]
-    for tp in (1, 2, 4, 8):
-        for pp in (1, 2, 4):
-            if pp * tp <= task["cluster"]["world_size"]:
-                layouts.append(dict(default, tp=tp, pp=pp))
-    return [*layouts, *[dict(x, mbs=2) for x in layouts]]
+    return task["search"].get("layouts", [])
 
 
 def render(task, layout, edits):

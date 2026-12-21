@@ -1,4 +1,4 @@
-"""Build Qwen36 execution plans and reconstruct updates from 32 physical rank reports."""
+"""Render a fixed FlagScale Megatron workload and verify its physical rank reports."""
 
 from __future__ import annotations
 
@@ -9,60 +9,161 @@ from .. import layouts
 from ..state import digest
 from ..task import number, require
 
-TREE = "/workspace/qwen3.5-122b-a10b/FlagScale"
-ENTRY = TREE + "/flagscale/train/megatron/train_qwen35.py"
+# Only trusted task fields can contribute to the launch. Keep workload controls
+# disjoint from launcher, checkpoint, observation and Agent-selected layout flags.
+MODEL_REQUIRED = {"precision", "seq_length", "num_layers", "hidden_size", "num_attention_heads"}
+MODEL_INTS = """
+seq_length max_padding_length max_position_embeddings num_layers hidden_size
+ffn_hidden_size num_attention_heads kv_channels num_query_groups rotary_base
+linear_attention_freq linear_conv_kernel_dim linear_key_head_dim linear_value_head_dim
+linear_num_key_heads linear_num_value_heads num_experts moe_router_topk moe_ffn_hidden_size
+moe_shared_expert_intermediate_size vocab_size make_vocab_size_divisible_by
+""".split()
+MODEL_FLAGS = """
+group_query_attention qk_layernorm swiglu untie_embeddings_and_output_weights
+layernorm_zero_centered_gamma attention_output_gate moe_shared_expert_gate
+enable_vision add_bias_linear attention_softmax_in_fp32
+""".split()
+MODEL_ENUMS = {
+    "precision": {"bf16"},
+    "normalization": {"RMSNorm", "LayerNorm"},
+    "position_embedding_type": {"learned_absolute", "rope", "mrope", "none"},
+    "experimental_attention_variant": {"gated_delta_net"},
+    "moe_router_dtype": {"fp32", "fp64"},
+    "moe_router_load_balancing_type": {
+        "aux_loss",
+        "seq_aux_loss",
+        "global_aux_loss",
+        "sinkhorn",
+        "none",
+    },
+}
+UPDATE_REQUIRED = {"global_batch_size", "optimizer", "lr"}
+UPDATE_FLAGS = {
+    "calculate_per_token_loss",
+    "accumulate_allreduce_grads_in_fp32",
+    "gradient_accumulation_fusion",
+}
+UPDATE_ENUMS = {
+    "optimizer": {"adam", "sgd"},
+    "lr_decay_style": {"constant", "linear", "cosine", "inverse-square-root"},
+}
+DATA_FLAGS = {"reset_position_ids", "reset_attention_mask", "create_attention_mask_in_dataloader"}
+# These Megatron switches are store_false options. Do not invent a corresponding
+# positive CLI option when the task requests the framework default.
+NEGATIVE_FLAGS = {
+    "enable_vision": "--no-enable-vision",
+    "add_bias_linear": "--disable-bias-linear",
+    "gradient_accumulation_fusion": "--no-gradient-accumulation-fusion",
+    "create_attention_mask_in_dataloader": "--no-create-attention-mask-in-dataloader",
+}
 
-# A workload must not pass launcher options, checkpoints or a baseline via
-# Megatron flags. Paths come from the provisioned input manifest exclusively.
-MODEL_FIELDS = frozenset(
-    """
-precision seq_length max_padding_length max_position_embeddings num_layers
-hidden_size num_attention_heads kv_channels num_query_groups group_query_attention
-qk_layernorm normalization norm_epsilon swiglu untie_embeddings_and_output_weights
-position_embedding_type rotary_percent rotary_base mrope_section
-experimental_attention_variant linear_attention_freq linear_conv_kernel_dim
-linear_key_head_dim linear_value_head_dim linear_num_key_heads linear_num_value_heads
-layernorm_zero_centered_gamma attention_output_gate num_experts moe_router_topk
-moe_ffn_hidden_size moe_shared_expert_gate moe_shared_expert_intermediate_size
-moe_router_dtype moe_router_load_balancing_type moe_aux_loss_coeff vocab_size
-make_vocab_size_divisible_by init_method_std
-""".split()
-)
-UPDATE_FIELDS = frozenset(
-    """
-global_batch_size optimizer lr min_lr lr_decay_style weight_decay adam_beta1
-adam_beta2 adam_eps clip_grad loss_scale
-""".split()
-)
+
+def entrypoint(task):
+    """Construct a container path without accepting an arbitrary script or import."""
+    cluster = task["cluster"]
+    root, module = cluster.get("framework_root"), cluster.get("entry_module")
+    require(
+        isinstance(root, str)
+        and re.fullmatch(r"(?:/[a-zA-Z0-9_.-]+)+", root)
+        and ".." not in PurePosixPath(root).parts
+        and str(PurePosixPath(root)) == root,
+        "invalid framework_root",
+    )
+    require(
+        isinstance(module, str)
+        and re.fullmatch(r"flagscale[.]train[.]megatron[.]train_[a-zA-Z0-9_]+", module),
+        "invalid FlagScale Megatron entry_module",
+    )
+    return str(PurePosixPath(root, *module.split(".")).with_suffix(".py"))
+
+
+def validate_options(options, required, flags, ints, reals, enums):
+    require(
+        required <= options.keys(), f"missing workload fields: {sorted(required - options.keys())}"
+    )
+    for key, value in options.items():
+        if key in flags:
+            require(type(value) is bool, f"invalid boolean {key}")
+        elif key in ints:
+            number(value, key, integer=True, minimum=1)
+        elif key in reals:
+            number(value, key)
+        elif key in enums:
+            require(
+                isinstance(value, str) and value in enums[key], f"invalid workload option {key}"
+            )
+        else:
+            raise ValueError(f"unexpected workload option {key}")
 
 
 def validate_workload(task):
+    entrypoint(task)
+    initial = task["initial_state"]
     require(
-        set(task["model"]) == MODEL_FIELDS and set(task["update"]) == UPDATE_FIELDS,
-        "expected only the Qwen36 model and update fields",
+        set(initial) == {"mode", "seed"} and initial["mode"] == "init", "unexpected initial state"
     )
-    require(set(task["initial_state"]) == {"mode", "seed"}, "unexpected initial state")
-    require(task["model"]["precision"] == "bf16", "H100 task requires BF16")
-    for key, value in {**task["model"], **task["update"]}.items():
-        if key == "mrope_section":
-            require(isinstance(value, list) and len(value) == 3, "expected three mrope sections")
-            for length in value:
-                number(length, key, integer=True, minimum=1)
-        elif isinstance(value, str):
-            require(re.fullmatch(r"[a-zA-Z][\w.]*", value), f"invalid workload option {key}")
-        elif not isinstance(value, bool):
-            number(value, key)
+    number(initial["seed"], "initial seed", integer=True)
+    model = dict(task["model"])
+    if "mrope_section" in model:
+        sections = model.pop("mrope_section")
+        require(isinstance(sections, list) and len(sections) == 3, "expected three mrope sections")
+        for length in sections:
+            number(length, "mrope_section", integer=True, minimum=1)
+    validate_options(
+        model,
+        MODEL_REQUIRED,
+        MODEL_FLAGS,
+        MODEL_INTS,
+        {"norm_epsilon", "rotary_percent", "moe_aux_loss_coeff", "init_method_std"},
+        MODEL_ENUMS,
+    )
+    require(not model.get("enable_vision"), "only text training is supported")
+    validate_options(
+        task["update"],
+        UPDATE_REQUIRED,
+        UPDATE_FLAGS,
+        {"global_batch_size"},
+        {
+            "lr",
+            "min_lr",
+            "weight_decay",
+            "adam_beta1",
+            "adam_beta2",
+            "adam_eps",
+            "clip_grad",
+            "loss_scale",
+        },
+        UPDATE_ENUMS,
+    )
+    data = dict(task["data"])
+    manifest = data.pop("manifest", None)
+    number(data.pop("min_sources", 1), "min_sources", integer=True, minimum=1)
+    require(
+        isinstance(manifest, str) and re.fullmatch(r"[a-zA-Z0-9_.-]+[.]json", manifest),
+        "invalid input manifest",
+    )
+    validate_options(
+        data, {"tokenizer_type"}, DATA_FLAGS, (), (), {"tokenizer_type": {"HFTokenizerFS"}}
+    )
 
 
-def valid_inventory(info):
+def valid_inventory(info, min_sources=1):
+    number(min_sources, "min_sources", integer=True, minimum=1)
     sources = info["sources"]
     require(
-        len({s["prefix"] for s in sources}) == len(sources) >= 2,
+        len({s["prefix"] for s in sources}) == len(sources) >= min_sources,
         "complete, non-duplicate dataset blend required",
     )
     for s in sources:
         number(s["weight"], "dataset weight", minimum=1e-30)
     for name in [info["tokenizer"], *[s["prefix"] for s in sources]]:
+        require(
+            isinstance(name, str)
+            and re.fullmatch(r"[\w.+=-]+(?:/[\w.+=-]+)*", name)
+            and not name.startswith("-"),
+            "invalid input path",
+        )
         path = PurePosixPath(name)
         require(
             not path.is_absolute() and ".." not in path.parts and path.parts and str(path) == name,
@@ -72,45 +173,41 @@ def valid_inventory(info):
 
 def command(task, plan, order, info, base):
     """Execution options are separate from the immutable model and update rules."""
-    valid_inventory(info)
+    validate_workload(task)
+    valid_inventory(info, task["data"].get("min_sources", 1))
     cfg = plan["config"]
     layout = plan["layout"]
     edits = plan["edits"]
+    axes = {k: layout[k] for k in (*layouts.FIELDS, "mbs")}
+    require(layouts.check_layout(task, axes) == layout, "plan changed")
     layouts.check_execution(layout, edits)
     require(
         cfg == layouts.render(task, layout, edits) and digest(cfg) == plan["config_id"],
         "plan changed",
     )
-    require(task["model"]["precision"] == "bf16", "H100 task requires BF16")
-    root = PurePosixPath(task["cluster"]["inputs_dir"])
+    cluster = task["cluster"]
+    root = PurePosixPath(cluster["inputs_dir"])
     m = order["measurement"]
-    count = m["warmup_updates"] + m["timed_updates"]
+    count = number(m["warmup_updates"], "warmup", integer=True) + number(
+        m["timed_updates"], "timed updates", integer=True, minimum=1
+    )
     # All values below come from the operator's fixed workload or typed layout.
     # No free-form arguments or shell fragments from model responses.
     fixed = dict(task["model"], **task["update"])
     fixed.pop("precision")
+    fixed.update({k: task["data"][k] for k in DATA_FLAGS if k in task["data"]})
     fixed.update(
         seed=task["initial_state"]["seed"],
         train_iters=count,
         num_workers=0,
         micro_batch_size=layout["mbs"],
-        tokenizer_type="HFTokenizerFS",
+        tokenizer_type=task["data"]["tokenizer_type"],
         tokenizer_path=str(root / info["tokenizer"]),
         bf16=True,
-        reset_position_ids=True,
-        reset_attention_mask=True,
-        calculate_per_token_loss=True,
-        accumulate_allreduce_grads_in_fp32=True,
-        attention_softmax_in_fp32=True,
     )
     fixed.update({name: layout[axis] for axis, name in layouts.FIELDS.items()})
     expected = dict(fixed)
-    # The image lacks Apex's gradient accumulation CUDA extension.
     args = [
-        "--no-gradient-accumulation-fusion",
-        "--no-enable-vision",
-        "--disable-bias-linear",
-        "--no-create-attention-mask-in-dataloader",
         "--log-throughput",
         "--log-interval",
         "1",
@@ -136,6 +233,10 @@ def command(task, plan, order, info, base):
         fixed.update(recompute_method="uniform", recompute_num_layers=1)
         expected.update(recompute_method="uniform", recompute_num_layers=1)
     for key, value in sorted(fixed.items()):
+        if key in NEGATIVE_FLAGS:
+            if not value:
+                args.append(NEGATIVE_FLAGS[key])
+            continue
         if value is False:
             continue
         args.append("--" + key.replace("_", "-"))
@@ -146,19 +247,26 @@ def command(task, plan, order, info, base):
         args.extend([str(s["weight"]), str(root / s["prefix"])])
     expected.update(
         data_path=args[args.index("--data-path") + 1 :],
-        enable_vision=False,
-        add_bias_linear=False,
         mock_data=False,
-        gradient_accumulation_fusion=False,
     )
     control = dict(
-        warmup=m["warmup_updates"], count=count, entrypoint=ENTRY, fields=sorted(expected), env=env
+        warmup=m["warmup_updates"],
+        count=count,
+        entrypoint=entrypoint(task),
+        framework_root=cluster["framework_root"],
+        entry_module=cluster["entry_module"],
+        fields=sorted(expected),
+        env=env,
     )
     if order["kind"] == "profile":
         control["capture"] = order["capture"]
     if "patch" in edits:
         patch = task["search"]["patches"][edits["patch"]]
-        require(patch["module"] != "flagscale.train.megatron.train_qwen35", "fixed training entry")
+        require(
+            patch["module"] != cluster["entry_module"]
+            and not cluster["entry_module"].startswith(patch["module"] + "."),
+            "fixed training entry",
+        )
         control["patch"] = {k: patch[k] for k in ("original_sha256", "patched_sha256", "module")}
     return dict(args=args, env=env, expected=expected, control=control)
 
@@ -212,14 +320,29 @@ def sample_order(records, layout, index):
 
 
 def normalize(task, plan, order, group, spec, results):
+    cluster = task["cluster"]
+    world = number(cluster["world_size"], "world_size", integer=True, minimum=1)
+    gpus = number(cluster["gpus_per_node"], "gpus_per_node", integer=True, minimum=1)
+    nodes, remainder = divmod(world, gpus)
+    target = entrypoint(task)
     require(
-        len(results) == 4 and all(r["code"] == 0 for r in results), "nonzero or missing node exit"
+        not remainder
+        and len(group["nodes"]) == nodes
+        and len(set(group["devices"])) == len(group["devices"]) == world,
+        "invalid physical topology",
+    )
+    require(
+        len(results) == nodes and all(r["code"] == 0 for r in results),
+        "nonzero or missing node exit",
     )
     records = sorted([r for n in results for r in n["records"]], key=lambda r: r["rank"])
-    require([r["rank"] for r in records] == list(range(32)), "incomplete physical rank set")
+    require([r["rank"] for r in records] == list(range(world)), "incomplete physical rank set")
     require(
         all(
-            len(n["records"]) == 8 and all(r["rank"] // 8 == i for r in n["records"])
+            n["node"] == i
+            and n["host"] == group["nodes"][i]
+            and len(n["records"]) == gpus
+            and all(r["rank"] // gpus == i for r in n["records"])
             for i, n in enumerate(results)
         ),
         "rank on wrong host",
@@ -230,9 +353,9 @@ def normalize(task, plan, order, group, spec, results):
     inventory = group["inventory"]
     for r in records:
         rank = r["rank"]
-        require(r["world"] == 32 and r["device"] == rank % 8, "unexpected device placement")
+        require(r["world"] == world and r["device"] == rank % gpus, "unexpected device placement")
         require(r["uuid"].lower() == group["devices"][rank].lower(), "GPU identity mismatch")
-        require(r["source"][ENTRY] == inventory["entry"], "wrong training entry")
+        require(r["source"].get(target) == inventory["entry"], "wrong training entry")
         require(
             r["tokenizer_id"] and r["tokenizer_id"] == records[0]["tokenizer_id"],
             "mixed tokenizers",

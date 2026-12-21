@@ -8,7 +8,6 @@ from statistics import mean, pstdev
 from .state import digest
 from .task import number, require
 
-H100_BF16_TFLOPS = 989.4
 SHORT_RUNS = {"screen_reference", "screen", "trial", "profile", "baseline_tie"}
 
 
@@ -25,7 +24,7 @@ def measurement_for(task, kind):
     """Resolve one update window for both launch and validation. Accept a kind or an order."""
     stage = _stage(kind)
     if stage == "smoke":
-        return {"warmup_updates": 0, "timed_updates": 3}
+        return {"warmup_updates": 0, "timed_updates": task["measurement"].get("smoke_updates", 3)}
     measurement = task["measurement"]
     if stage in SHORT_RUNS:
         measurement = measurement.get("screen", measurement)
@@ -181,7 +180,10 @@ def validate_run(task, plan, order, receipt, reference=None):
     times = [number(u["step_ms"], "step_ms", minimum=0.000001) for u in updates[start:]]
     if h100:
         throughput = mean(u["tflops_per_gpu"] for u in updates[start:])
-        result.update(tflops_per_gpu=throughput, mfu_pct=100 * throughput / H100_BF16_TFLOPS)
+        peak = number(
+            task["cluster"]["bf16_peak_tflops_per_gpu"], "BF16 peak per GPU", minimum=1e-9
+        )
+        result.update(tflops_per_gpu=throughput, mfu_pct=100 * throughput / peak)
     # Exclude elapsed time and layout: these may legitimately differ across arms.
     phase = "screen" if stage in SHORT_RUNS else "formal"
     workload = [(r["sample_id"], r["tokens"], r.get("mask_id")) for r in updates]

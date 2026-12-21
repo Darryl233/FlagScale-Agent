@@ -1,8 +1,9 @@
 """Exercise decisions, not a fixed order of workflow callbacks."""
 
+from pathlib import Path
+
 import pytest
 from training_rsi.adapters import replay
-from training_rsi.agent import SKILL
 from training_rsi.cli import main
 from training_rsi.controller import Controller
 from training_rsi.report import export
@@ -13,7 +14,7 @@ from training_rsi.task import load_task
 
 @pytest.fixture
 def store(tmp_path):
-    state = State(tmp_path / "search", load_task(SKILL / "examples/task.yaml"))
+    state = State(tmp_path / "search", load_task(Path(__file__).parent / "fixtures/replay.yaml"))
     yield state
     state.close()
 
@@ -350,7 +351,9 @@ def test_no_fallback_without_credentials(tmp_path, monkeypatch):
     monkeypatch.setenv("FLAGSCALE_AGENT_CONFIG", str(config))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     path = tmp_path / "search"
-    assert main(["run", str(SKILL / "examples/task.yaml"), "--root", str(path)]) == 2
+    assert (
+        main(["run", str(Path(__file__).parent / "fixtures/replay.yaml"), "--root", str(path)]) == 2
+    )
     assert main(["resume", str(path), "--offline"]) == 2
     assert main(["resume", str(path)]) == 2
     assert not (path / "runs").exists()

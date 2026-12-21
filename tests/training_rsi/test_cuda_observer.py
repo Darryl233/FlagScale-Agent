@@ -163,7 +163,7 @@ def train(model):
     )
     folder = tree / "flagscale/train/megatron"
     (folder / "layer.py").write_text("value=1\n")
-    entry = folder / "train_qwen35.py"
+    entry = folder / "train_text.py"
     entry.write_text(
         """
 import sys
@@ -176,6 +176,8 @@ train([Model()])
     )
     return dict(
         entrypoint=str(entry),
+        framework_root=str(tree),
+        entry_module="flagscale.train.megatron.train_text",
         warmup=1,
         count=3,
         fields=["attention_backend", "seq_length"],
@@ -246,4 +248,31 @@ def test_missing_training_hook_does_not_publish(tmp_path, job):
     Path(job["entrypoint"]).write_text("pass\n")
     result = launch(tmp_path, job)
     assert result.returncode and "train() not reached" in result.stderr
+    assert not list(tmp_path.glob("rank_*.json"))
+
+
+@pytest.mark.parametrize("bad", ["entry", "symlink", "module", "patch", "root"])
+def test_only_designated_module_under_framework_root(tmp_path, job, bad):
+    entry = Path(job["entrypoint"])
+    old = tmp_path / "another.py"
+    old.write_text("raise RuntimeError('executed unapproved training code')")
+    if bad == "entry":
+        job["entrypoint"] = str(old)
+    elif bad == "symlink":
+        entry.unlink()
+        entry.symlink_to(old)
+    elif bad == "module":
+        job["entry_module"] = "other.train"
+    elif bad == "patch":
+        job["patch"] = {"module": job["entry_module"]}
+    else:
+        job["framework_root"] = str(tmp_path)
+    with pytest.raises(RuntimeError, match="entry|module"):
+        observer.training_entry(job)
+
+
+def test_no_general_environment_access(tmp_path, job):
+    job["env"] = {"PATH": "/opt/bin"}
+    result = launch(tmp_path, job)
+    assert result.returncode and "unsupported environment field" in result.stderr
     assert not list(tmp_path.glob("rank_*.json"))

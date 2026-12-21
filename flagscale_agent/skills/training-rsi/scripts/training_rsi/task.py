@@ -49,6 +49,8 @@ def load_task(path: Path):
     require(len(cap) == world, "one capacity per rank required")
     c["capacity_gib"] = [number(x, "capacity_gib", minimum=0.001) for x in cap]
     h100 = c["backend"] == "h100_ssh"
+    if c["backend"] != "replay":
+        require("layouts" not in task.get("search", {}), "coordinator must propose initial layouts")
     if h100:
         from .adapters.h100_pool import validate_cluster
         from .adapters.h100_training import validate_workload
@@ -56,15 +58,14 @@ def load_task(path: Path):
         validate_cluster(c)
         validate_workload(task)
         require("reproduce_nodes" not in c and "origin_id" not in c, "reserved for reproduction")
-        require(world == 32, "H100 requires four eight-GPU nodes")
+        number(c["bf16_peak_tflops_per_gpu"], "BF16 peak per GPU", minimum=1e-9)
         require("replay" not in task and "template" not in task, "no previous run or template")
-        require("layouts" not in task.get("search", {}), "coordinator must propose initial layouts")
         require("template" not in c, "no previous template")
         require(
             task["initial_state"]["mode"] == "init", "H100 cold start needs random initialization"
         )
         require(not task["data"].get("mock_data"), "mock data cannot establish a baseline")
-        require(set(task["data"]) == {"manifest"}, "expected only a read-only blend manifest")
+        number(task["data"].get("min_sources", 1), "min_sources", integer=True, minimum=1)
         manifest = task["data"]["manifest"]
         require(
             isinstance(manifest, str)
@@ -73,7 +74,7 @@ def load_task(path: Path):
             "invalid input manifest",
         )
     elif c["backend"] == "ascend_pair":
-        require(world == 32, "ascend_pair requires 2 x 16 ranks")
+        require(world % 2 == 0, "ascend_pair needs equal ranks on both hosts")
         launcher = (path.parent / c["launcher"]).resolve(strict=True)
         c["launcher"] = str(launcher)
         template = (
@@ -102,11 +103,12 @@ def load_task(path: Path):
             "resume requires checkpoint, digest and data_cursor",
         )
     m = task["measurement"]
+    smoke = number(m.setdefault("smoke_updates", 3), "smoke updates", integer=True, minimum=1)
     number(m["warmup_updates"], "warmup", integer=True)
     number(m["timed_updates"], "window", integer=True, minimum=1)
     require(
-        m["warmup_updates"] + m["timed_updates"] >= 3,
-        "reference must cover the three smoke updates",
+        m["warmup_updates"] + m["timed_updates"] >= smoke,
+        "reference must cover the smoke updates",
     )
     if "screen" in m:
         short = m["screen"]
@@ -114,18 +116,11 @@ def load_task(path: Path):
         number(short["warmup_updates"], "screen warmup", integer=True, minimum=1)
         number(short["timed_updates"], "screen updates", integer=True, minimum=2)
         require(
-            sum(short.values()) <= m["warmup_updates"] + m["timed_updates"],
-            "screen longer than formal run",
+            smoke <= sum(short.values()) <= m["warmup_updates"] + m["timed_updates"],
+            "screen must cover smoke updates and fit the formal window",
         )
     if h100:
-        require(
-            "screen" in m and (m["warmup_updates"], m["timed_updates"]) == (70, 30),
-            "H100 task needs a short screen and 100 updates measured over 71-100",
-        )
-        require(
-            task["model"]["seq_length"] == 32768 and task["update"]["global_batch_size"] == 256,
-            "Qwen36 H100 workload requires seq 32768 and GBS 256",
-        )
+        require("screen" in m, "H100 requires a separate screening window")
     number(m["pairs"], "pairs", integer=True, minimum=2)
     number(m.setdefault("min_delta_ms", 0), "min_delta_ms")
     require(task["numerics"]["reference"] == "trusted_entry", "expected trusted_entry reference")
@@ -138,9 +133,7 @@ def load_task(path: Path):
             number(check[field], field)
     if h100:
         require(
-            len(checks) == 1
-            and checks[0]["metric"] == "loss"
-            and max(checks[0]["rtol"], checks[0]["atol"]) <= 0.001,
+            len(checks) == 1 and checks[0]["metric"] == "loss",
             "invalid H100 loss check",
         )
     for key, val in task.get("budget", {}).items():
@@ -149,7 +142,6 @@ def load_task(path: Path):
     s = task.setdefault("search", {})
     # Freeze only explicitly supplied training modules. No model-provided file paths.
     if h100:
-        require(s.get("max_layouts", 4) >= 2, "H100 needs room for at least two layouts")
         number(s.setdefault("allocation_wait_s", 60), "allocation_wait_s", integer=True)
         for group in ("sources", "editable_modules", "patches"):
             for spec in s.get(group, {}).values():
@@ -198,6 +190,7 @@ def load_task(path: Path):
 
         s["patches"] = {k: freeze(spec, path.parent) for k, spec in s["patches"].items()}
     for key, default in (
+        ("min_layouts", 1),
         ("max_layouts", 4),
         ("max_candidates", 4),
         ("max_depth", 4),
@@ -205,6 +198,7 @@ def load_task(path: Path):
         ("timeout_s", 21600 if h100 else 1800),
     ):
         number(s.setdefault(key, default), key, integer=True, minimum=1)
+    require(s["min_layouts"] <= s["max_layouts"], "min_layouts exceeds max_layouts")
     number(s.setdefault("margin_gib", 0.5), "margin_gib")
     number(s.setdefault("estimate_s", s["timeout_s"]), "estimate_s", minimum=0.001)
     ranks = s.setdefault("profile_ranks", list(range(world)))
@@ -214,7 +208,21 @@ def load_task(path: Path):
         and all(type(r) is int and 0 <= r < world for r in ranks),
         "invalid profile_ranks",
     )
-    task["workload_id"] = digest(
-        {k: task[k] for k in ("model", "data", "update", "initial_state", "numerics")}
-    )
+    workload = {k: task[k] for k in ("model", "data", "update", "initial_state", "numerics")}
+    if h100:
+        workload["entry"] = {k: c[k] for k in ("framework_root", "entry_module")}
+    task["workload_id"] = digest(workload)
+    if "guide" in task:
+        # Only the operator can opt into one task-local document. Snapshot its
+        # text now so a restart cannot import another task or a modified guide.
+        name = task["guide"]
+        require(
+            isinstance(name, str) and Path(name).name == name and name.endswith(".md"),
+            "guide must name a Markdown file beside the task",
+        )
+        from .isolation import evidence_file
+
+        root = path.resolve().parent
+        file = evidence_file(root, root / name)
+        task["guide"] = dict(name=name, text=file.read_text(encoding="utf-8"))
     return task

@@ -164,7 +164,7 @@ class Stub(OpenAIProvider):
             ("read_file", {"path": "source/layer"}),
             ("edit_file", {"path": "draft/layer", "old_string": "1", "new_string": "2"}),
             ("read_file", {"path": "references/experiments.md"}),
-            ("read_file", {"path": "references/h100.md"}),
+            ("read_file", {"path": "references/tools.md"}),
         ])
         self.step = 0
     def chat_stream(self, messages, tools, **kwargs):
@@ -181,9 +181,9 @@ class Stub(OpenAIProvider):
             assert "ERROR:" in str(messages[-1])
         if self.step == 7:
             assert messages[-1]["role"] == "tool"
-            assert "从 Mac 执行 H100 实验" in messages[-1]["content"]
+            assert "TrainingRSI 工具使用说明" in messages[-1]["content"]
         else:
-            assert "从 Mac 执行 H100 实验" not in str(messages)
+            assert "TrainingRSI 工具使用说明" not in str(messages)
         call = next(self.calls, None)
         self.step += 1
         if call:

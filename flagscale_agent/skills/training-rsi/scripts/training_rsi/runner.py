@@ -34,7 +34,9 @@ def supervise(work):
         raw = ascend_pair.run(job["task"], job["plan"], job["order"], work)
     except Exception as e:
         raw = {"status": "failed", "reason": f"{type(e).__name__}: {e}"}
-    raw["device_seconds"] = ascend_pair.device_seconds(work, time.monotonic() - t0)
+    raw["device_seconds"] = ascend_pair.device_seconds(
+        work, time.monotonic() - t0, job["task"]["cluster"]["world_size"]
+    )
     publish(work / "receipt.json", raw)
 
 
