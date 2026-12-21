@@ -98,6 +98,22 @@ def load_task(path: Path):
         require(key in ("wall_minutes", "device_hours", "max_runs"), f"unknown budget {key}")
         number(val, key, integer=key == "max_runs")
     s = task.setdefault("search", {})
+    # Freeze only explicitly supplied training modules. No model-provided file paths.
+    for group in ("sources", "editable_modules"):
+        for module, spec in s.get(group, {}).items():
+            require(all(t.isidentifier() for t in module.split(".")), "invalid source module")
+            source = (path.parent / spec["source"]).resolve(strict=True)
+            require(source.name == module.split(".")[-1] + ".py", "expected Python module")
+            spec["text"] = source.read_bytes().decode()
+            if group == "editable_modules":
+                bounds = spec["extra_gib"]
+                require(isinstance(bounds, list) and len(bounds) == world, "missing patch bounds")
+                for bound in bounds:
+                    number(bound, "extra_gib")
+    require(
+        not set(s.get("sources", {})) & set(s.get("editable_modules", {})),
+        "source module listed twice",
+    )
     if "selective_extra_gib" in s:
         upper = s["selective_extra_gib"]
         upper = upper if isinstance(upper, list) else [upper] * world
@@ -120,7 +136,8 @@ def load_task(path: Path):
     for key, default in (
         ("max_layouts", 4),
         ("max_candidates", 4),
-        ("max_depth", 1),
+        ("max_depth", 4),
+        ("max_decisions", 64),
         ("timeout_s", 1800),
     ):
         number(s.setdefault(key, default), key, integer=True, minimum=1)

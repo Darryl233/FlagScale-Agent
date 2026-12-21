@@ -59,6 +59,8 @@ class State:
             self.put("task", task["task_id"], task)
             publish(self.root / "task.json", task)
         self.task = self.rows("task")[0]
+        for record in self.rows("generated_patches"):
+            self.task["search"].setdefault("patches", {})[record["name"]] = record["patch"]
 
     def close(self):
         self.db.close()

@@ -13,6 +13,7 @@ cluster: {backend: replay, world_size: 2, capacity_gib: [32, 32]}
 measurement: {warmup_updates: 1, timed_updates: 3, pairs: 3, min_delta_ms: 1}
 budget: {device_hours: 1, max_runs: 50}
 search:
+  max_depth: 1
   layouts: [{tp: 1}, {tp: 2}, {tp: 1, mbs: 3}]
   estimate_s: 1
   margin_gib: 1

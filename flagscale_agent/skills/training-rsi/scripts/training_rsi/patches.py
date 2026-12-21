@@ -20,14 +20,20 @@ def freeze(spec, root):
         old = edit["before"]
         require(old and after.count(old) == 1, f"ambiguous or missing patch context in {module}")
         after = after.replace(old, edit["after"], 1)
+    return from_text(module, before, after, spec)
+
+
+def from_text(module, before, after, spec):
+    original = before.encode()
     require(after != before, "empty patch")
-    compile(after, str(path), "exec")
+    compile(after, module, "exec")
+    path = module.split(".")[-1] + ".py"
     diff = "".join(
         unified_diff(
             before.splitlines(True),
             after.splitlines(True),
-            fromfile="a/" + path.name,
-            tofile="b/" + path.name,
+            fromfile="a/" + path,
+            tofile="b/" + path,
         )
     )
     return dict(

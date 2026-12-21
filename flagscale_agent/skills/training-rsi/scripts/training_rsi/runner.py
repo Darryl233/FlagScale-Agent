@@ -62,10 +62,8 @@ class ExperimentWorker:
         rid = "r-" + digest([self.task["task_id"], plan["plan_id"], kind, key])[:20]
         done = state.get("experiments", rid)
         if done:
-            require(
-                digest(read(state.root / "runs" / rid / "receipt.json")) == done["receipt_digest"],
-                f"receipt changed for {rid}",
-            )
+            if digest(read(state.root / "runs" / rid / "receipt.json")) != done["receipt_digest"]:
+                raise Conflict(f"receipt changed for {rid}")
             return done
         work = state.root / "runs" / rid
         order = state.get("orders", rid)
@@ -154,9 +152,8 @@ class ExperimentWorker:
             if not reference:
                 ref = self.state.get("experiments", ref_id)
                 reference = read(self.state.root / "runs" / ref_id / "receipt.json")
-                require(
-                    ref["valid"] and digest(reference) == ref["receipt_digest"], "invalid reference"
-                )
+                if not ref["valid"] or digest(reference) != ref["receipt_digest"]:
+                    raise Conflict("invalid reference")
         result = dict(
             order,
             receipt_digest=digest(raw),

@@ -1,4 +1,4 @@
-"""Skill loading, method isolation and real subprocess contracts with a stub provider."""
+"""Native FlagScale WorkerAgent sessions, without network or training devices."""
 
 import json
 import os
@@ -7,46 +7,54 @@ from pathlib import Path
 
 import pytest
 from training_rsi import agent
-from training_rsi.state import digest
 
+from flagscale_agent.react.multi_agent import dispatch
 from flagscale_agent.react.skills import SkillManager
 
 
 def test_skill_loads_and_role_isolation():
     manager = SkillManager([str(agent.SKILL.parent)])
     assert '<skill name="training-rsi">' in manager.load("training-rsi")
-    systems = {}
-    for phase in agent.ROLES:
-        view = dict(role=phase, options={"a": {}}, knowledge="sample-only-untrusted-text")
+    systems = []
+    for role in agent.ROLES:
+        view = dict(role=role, knowledge="sample-only-untrusted-text")
         system, task = agent.messages(view)
         assert system["role"] == "system" and task["role"] == "user"
         assert view["knowledge"] not in system["content"]
         assert json.loads(task["content"].split("\n")[-1]) == view
-        assert "## " + phase + "\n" in task["content"]
-        assert "## " + phase + "\n" not in system["content"]
+        assert "## " + role + "\n" in task["content"]
         assert "scripts/" not in system["content"]
-        assert "proposal" not in system["content"]
+        assert "TASK_COMPLETE" not in system["content"]
         assert agent.messages(dict(view, knowledge="other"))[0] == system
-        systems[phase] = system["content"]
-    assert systems["screen"] == systems["attribute"]
-    assert len(set(systems.values())) == 4
+        systems.append(system["content"])
+    assert len(set(systems)) == 4
     with pytest.raises(ValueError, match="unknown"):
-        agent.messages(dict(role="../../SKILL", options={}))
+        agent.messages(dict(role="../../SKILL"))
 
 
 def test_dispatch(tmp_path, monkeypatch):
     exe = tmp_path / "stub-worker"
     exe.write_text(
         f"#!{sys.executable}\n"
-        + """
+        + r"""
 import json
 from training_rsi.agent import worker_main
-class Stub:
-    def chat(self,messages,tools):
-        assert not tools
-        assert [m["role"] for m in messages] == ["system","user"]
-        ctx=json.loads(messages[-1]["content"].split("\\n")[-1])
-        return {"content":json.dumps(dict(order=list(ctx["options"]), reason="stub"))}
+from flagscale_agent.react.providers.openai_provider import OpenAIProvider
+class Stub(OpenAIProvider):
+    def __init__(self):
+        self.n=0
+
+    def chat_stream(self, messages, tools, **kwargs):
+        self.n+=1
+        assert "read_file" in {t["function"]["name"] for t in tools}
+        assert messages[0]["role"]=="system" and "TASK_COMPLETE" not in messages[0]["content"]
+        if self.n==1:
+            yield dict(type="tool_start", id="call1", name="read_file")
+            yield dict(type="tool_delta",id="call1",arguments_delta='{"path":"fact"}')
+        else:
+            assert any("device-17" in str(m["content"]) for m in messages if m["role"]=="tool")
+            yield dict(type="text",content='{"action":"finish","reason":"device-17"}\n[TASK_COMPLETE]')
+        yield dict(type="done")
 worker_main(Stub())
 """
     )
@@ -55,15 +63,48 @@ worker_main(Stub())
     repo = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(map(str, [agent.SKILL / "scripts", repo])))
     monkeypatch.setenv("FLAGSCALE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
     policy = agent.AgentPolicy(tmp_path, "openai")
-    view = dict(role="screen", options={"a": {}, "b": {}})
-    decision = policy(view)
-    assert decision["reason"] == "stub" and decision["contract_id"]
-    assert decision["request_id"] == digest(agent.messages(view))
-    assert policy(view) == decision
+    evidence = tmp_path / "evidence"
+    evidence.write_text("device-17")
+    views = [
+        dict(role=role, id=role, files={"fact": str(evidence)})
+        for role in ("coordinator", "experiment")
+    ]
+    with monkeypatch.context() as failed:
+        failed.setattr(dispatch, "start_dispatch_many", lambda *a, **kw: {"dispatch_id": "failed"})
+        failed.setattr(
+            dispatch,
+            "poll_dispatch",
+            lambda *a, **kw: {"state": "complete", "records": [{"passed": False}] * len(views)},
+        )
+        with pytest.raises(ValueError, match="result rejected"):
+            policy.batch(views)
+    decisions = policy.batch(views)
+    assert [d["reason"] for d in decisions] == ["device-17"] * 2
+    assert len({d["contract_id"] for d in decisions}) == 2
+    assert policy.batch(views) == decisions
+    # After a controller restart only the ledger may survive the dispatch thread.
+    handle = next((tmp_path / "agents").glob("*/retry-1/dispatch.json"))
+    agent.publish(handle, dict(agent.read(handle), owner=-1))
+    monkeypatch.setattr(
+        dispatch,
+        "poll_dispatch",
+        lambda *a, **kw: {"state": "running", "task_ids": [d["contract_id"] for d in decisions]},
+    )
+    assert policy.batch(views) == decisions
 
 
-@pytest.mark.parametrize("order", [["a"], ["a", "foreign"], ["a", "a"], ["a", 1], "ab"])
-def test_invalid_ranking(order):
-    with pytest.raises(ValueError, match="invalid agent selection"):
-        agent.validate_decision({"options": {"a": {}, "b": {}}}, {"order": order, "reason": "test"})
+def test_scoped_registry(tmp_path):
+    source = tmp_path / "source.py"
+    source.write_text("x = 1\n")
+    draft = tmp_path / "draft.py"
+    draft.write_text(source.read_text())
+    tools = agent.role_registry(
+        SkillManager([]), {"source": source, "draft": draft}, {"draft": draft}
+    )
+    assert "ERROR" in tools.execute("read_file", path="../private")
+    assert "ERROR" in tools.execute("edit_file", path="source", old_string="1", new_string="2")
+    assert "ERROR" in tools.execute("shell", command="grep x source && pwd")
+    tools.execute("edit_file", path="draft", old_string="1", new_string="2")
+    assert draft.read_text() == "x = 2\n" and source.read_text() == "x = 1\n"

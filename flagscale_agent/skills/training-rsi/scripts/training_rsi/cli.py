@@ -56,10 +56,14 @@ def main(argv=None):
         if name == "export":
             p.add_argument("--out", type=Path, required=True)
         if name in ("run", "resume"):
-            p.add_argument(
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument(
                 "--agent",
                 choices=("openai", "anthropic"),
-                help="optional FlagScale worker provider",
+                help="FlagScale provider for the coordinator and workers (default: configured provider)",
+            )
+            mode.add_argument(
+                "--offline", action="store_true", help="fixture regression only (replay backend)"
             )
     args = parser.parse_args(argv)
     try:
@@ -67,6 +71,8 @@ def main(argv=None):
             result = reproduce(args.source, args.root)
         else:
             task = load_task(args.source) if args.command == "run" else None
+            if task and args.offline:
+                require(task["cluster"]["backend"] == "replay", "--offline requires replay data")
             with closing(State(args.root, task)) as state:
                 if args.command == "status":
                     result = state.status()
@@ -74,12 +80,12 @@ def main(argv=None):
                     export(state, args.out)
                     result = dict(output=str(args.out.resolve()))
                 else:
-                    policy = None
-                    if args.agent:
-                        from .agent import AgentPolicy
-
-                        policy = AgentPolicy(state.root, args.agent)
-                    result = Controller(state, policy=policy).drive()
+                    saved = state.get("refs", "mode")
+                    mode = "offline" if args.offline else args.agent or saved or "configured"
+                    require(
+                        not saved or saved == mode, "resume must use the original decision mode"
+                    )
+                    result = Controller(state, mode=mode).drive()
         print(encode(result))
         return (
             1
