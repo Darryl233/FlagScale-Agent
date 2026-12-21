@@ -270,6 +270,83 @@ def test_ssh_environment_and_failure(monkeypatch):
         pool.ssh(host, "command", timeout=9)
 
 
+@pytest.mark.parametrize(
+    ("command", "busy"),
+    [
+        ("sleep", False),
+        ("python3.11", True),
+        ("torchrun", True),
+        ("pt_elastic", True),
+        ("pt_main_thread", True),
+        ("mpirun", True),
+    ],
+)
+def test_docker_top_requires_pid_and_matches_only_the_command(command, busy):
+    # Execute the actual shell probe with a local Docker stand-in. A successful
+    # container has at least one process, with the PID column required by Docker.
+    stub = """
+readlink() { echo "$3"; }
+docker() {
+  test "$*" = "top test-container -eo pid,comm" || return 1
+  printf "PID     COMMAND\\n   71    sleep\\n  120\\t%s   \\n" "$process"
+}
+process="$1"
+set -- test-container /inputs /work
+"""
+    result = subprocess.run(
+        ["bash", "-se", "--", command],
+        input=stub + pool._SAMPLE + '}\nsample "$1"\n',
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.strip() == ("busy" if busy else "")
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("No such container", "Docker container not found"),
+        ("No such object", "Docker container not found"),
+        ("access denied", "docker inspect failed"),
+        ("top", "docker top failed"),
+        ("empty top", "docker top failed"),
+        ("connection", "SSH connection failed"),
+    ],
+)
+def test_probe_reports_only_the_failed_stage(monkeypatch, failure, expected):
+    host = "10.0.0.1"
+    inspect = pool._inspect({"execution": {"container": "test-container"}})
+    sample = "set -- test-container /inputs /work\n" + pool._SAMPLE + '}\nsample "$1"\n'
+    script = sample if failure in ("top", "empty top") else inspect
+    local_run = subprocess.run
+
+    def fake_ssh(argv, **options):
+        assert argv[0] == "ssh" and options["input"] == script
+        if failure == "connection":
+            return SimpleNamespace(returncode=255, stderr="sensitive network detail")
+        stub = """
+readlink() { echo "$3"; }
+docker() {
+  echo "$problem: sensitive detail" >&2
+  if [ "$problem" = "empty top" ]; then echo 'PID COMMAND'; return 0; fi
+  return 1
+}
+problem="$1"
+"""
+        return local_run(
+            ["bash", "-se", "--", failure],
+            input=stub + script + "\n",
+            text=True,
+            capture_output=True,
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_ssh)
+    with pytest.raises(RuntimeError) as caught:
+        pool.ssh(host, script)
+    assert str(caught.value) == f"{host} {expected}"
+
+
 def test_pool_uses_requested_node_geometry(rig, tmp_path):
     task, nodes = rig
     cluster = task["cluster"]

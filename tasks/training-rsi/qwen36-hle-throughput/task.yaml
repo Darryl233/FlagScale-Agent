@@ -1,0 +1,107 @@
+# Training constraints only. Supply an isolated container and read-only input manifest.
+schema_version: 2
+task_id: qwen36-hle-throughput
+guide: README.md
+hardware:
+  type: cuda
+  model: NVIDIA H100
+  bf16_peak_tflops_per_device: 989.4
+  require_nvlink: true
+  require_rdma: true
+cluster:
+  hosts: [10.8.1.105, 10.8.1.106, 10.8.1.155, 10.8.2.151, 10.8.1.137, 10.8.1.23, 10.8.1.40, 10.8.1.170]
+  world_size: 32
+  devices_per_node: 8
+  capacity_gib: 80
+execution:
+  type: ssh_docker
+  # Dedicated container entrypoint for thread compatibility on the current Docker hosts.
+  python: /opt/training-rsi/bin/python
+  image_id: sha256:5995116edabb11e35f6d60fb4978400b8d10a1a3d642744feeb983a929af5177
+  container: liyuzhuo-trainingrsi-clean
+  inputs_dir: /public-nvme/flagscale/liyuzhuo/training-rsi-inputs
+  work_dir: /public-nvme/flagscale/liyuzhuo/training-rsi-clean
+framework:
+  type: megatron
+  root: /workspace/qwen3.5-122b-a10b/FlagScale
+  entry_module: flagscale.train.megatron.train_qwen35
+model:
+  enable_vision: false
+  add_bias_linear: false
+  attention_softmax_in_fp32: true
+  precision: bf16
+  seq_length: 32768
+  max_padding_length: 32768
+  max_position_embeddings: 262144
+  num_layers: 40
+  hidden_size: 2048
+  num_attention_heads: 16
+  kv_channels: 256
+  num_query_groups: 2
+  group_query_attention: true
+  qk_layernorm: true
+  normalization: RMSNorm
+  norm_epsilon: 1.0e-6
+  swiglu: true
+  untie_embeddings_and_output_weights: true
+  position_embedding_type: mrope
+  rotary_percent: 0.25
+  rotary_base: 1000000
+  mrope_section: [11, 11, 10]
+  experimental_attention_variant: gated_delta_net
+  linear_attention_freq: 4
+  linear_conv_kernel_dim: 4
+  linear_key_head_dim: 128
+  linear_value_head_dim: 128
+  linear_num_key_heads: 16
+  linear_num_value_heads: 32
+  layernorm_zero_centered_gamma: true
+  attention_output_gate: true
+  num_experts: 256
+  moe_router_topk: 8
+  moe_ffn_hidden_size: 512
+  moe_shared_expert_gate: true
+  moe_shared_expert_intermediate_size: 512
+  moe_router_dtype: fp32
+  moe_router_load_balancing_type: global_aux_loss
+  moe_aux_loss_coeff: 0.001
+  vocab_size: 248320
+  make_vocab_size_divisible_by: 64
+  init_method_std: 0.006
+data:
+  manifest: hle-blend.json
+  min_sources: 3
+  tokenizer_type: HFTokenizerFS
+  reset_position_ids: true
+  reset_attention_mask: true
+  create_attention_mask_in_dataloader: false
+initial_state: {mode: init, seed: 233}
+update:
+  calculate_per_token_loss: true
+  accumulate_allreduce_grads_in_fp32: true
+  gradient_accumulation_fusion: false
+  global_batch_size: 256
+  optimizer: adam
+  lr: 1.0e-5
+  min_lr: 1.0e-5
+  lr_decay_style: constant
+  weight_decay: 0.1
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-8
+  clip_grad: 1.0
+  loss_scale: 1.0
+numerics:
+  reference: trusted_entry
+  checks:
+    - {metric: loss, atol: 0.001, rtol: 0.001}
+search:
+  timeout_s: 21600
+  allocation_wait_s: 60
+  min_layouts: 2
+measurement:
+  smoke_updates: 3
+  screen: {warmup_updates: 3, timed_updates: 5}
+  warmup_updates: 70
+  timed_updates: 30
+  pairs: 2

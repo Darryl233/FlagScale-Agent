@@ -15,7 +15,8 @@ cluster:
   capacity_gib: 80
 execution:
   type: ssh_docker
-  python: /root/miniconda3/envs/flagscale-train/bin/python
+  # Dedicated container entrypoint for thread compatibility on the current Docker hosts.
+  python: /opt/training-rsi/bin/python
   image_id: sha256:5995116edabb11e35f6d60fb4978400b8d10a1a3d642744feeb983a929af5177
   container: liyuzhuo-trainingrsi-clean
   inputs_dir: /public-nvme/flagscale/liyuzhuo/training-rsi-inputs

@@ -361,3 +361,30 @@ def test_old_schema_cannot_resume_or_initialize(tmp_path, capsys):
     assert "schema_version 2" in capsys.readouterr().err
     with closing(State(root)) as state:
         assert not state.rows("orders")
+
+
+def test_hle_performance_brief_has_separate_workload_and_requires_all_three_inputs(monkeypatch):
+    original = BRIEFS / "qwen36-h100/task.yaml"
+    folder = BRIEFS / "qwen36-hle-throughput"
+    root = Path(yaml.safe_load(original.read_text())["execution"]["inputs_dir"]).parent
+    monkeypatch.setenv("TRAINING_RSI_STORAGE_ROOT", str(root))
+    mixed = load_task(original)
+    task = load_task(folder / "task.yaml")
+    assert task["task_id"] != mixed["task_id"]
+    assert task["workload_id"] != mixed["workload_id"]
+    for key in ("measurement", "model", "initial_state", "update", "numerics"):
+        assert task[key] == mixed[key]
+    assert "layouts" not in task["search"]
+    assert task["data"]["manifest"] != mixed["data"]["manifest"]
+    assert task["data"]["min_sources"] == 3
+    framework = framework_adapter(task)
+    probe = framework.input_fields(task)
+    inventory = dict(
+        tokenizer="model",
+        sources=[dict(prefix="hle/round1", weight=1), dict(prefix="hle/round2", weight=1)],
+    )
+    with pytest.raises(ValueError, match="complete"):
+        framework.valid_inventory(inventory, probe["min_sources"])
+    inventory["sources"].append(dict(prefix="hle/tool", weight=1))
+    framework.valid_inventory(inventory, probe["min_sources"])
+    assert str(folder.relative_to(BRIEFS.parents[1])) in task["guide"]["text"]

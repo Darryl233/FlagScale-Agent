@@ -250,13 +250,25 @@ def ssh(host, script, *, timeout=60):
             input=script,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             env={k: os.environ[k] for k in allowed if k in os.environ},
         )
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(f"{host} SSH unavailable or timed out") from e
     if ret.returncode:
-        raise RuntimeError(f"{host} SSH or remote command failed ({ret.returncode})")
+        # OpenSSH reserves 255 for connection failures. The probe maps failed
+        # inspect/top calls to separate statuses. Never publish remote stderr.
+        if ret.returncode == 255:
+            reason = "SSH connection failed"
+        elif ret.returncode == 71 and _SAMPLE in script:
+            reason = "docker top failed"
+        elif ret.returncode == 70 and _INSPECT in script:
+            missing = re.search(r"\bno such (container|object)\b", ret.stderr, re.I)
+            reason = "Docker container not found" if missing else "docker inspect failed"
+        else:
+            reason = f"remote command failed ({ret.returncode})"
+        raise RuntimeError(f"{host} {reason}")
     return ret.stdout
 
 
@@ -266,6 +278,10 @@ _INSPECT = (
     "'[{{json .Id}},{{json .Image}},{{json .State.Status}},"
     "{{json .HostConfig.Privileged}},{{json .Mounts}}]' -- "
 )
+
+
+def _inspect(task):
+    return _INSPECT + shlex.quote(task["execution"]["container"]) + " || exit 70"
 
 
 def _container(task, meta):
@@ -299,8 +315,9 @@ _SAMPLE = """set -euo pipefail
 export LC_ALL=C
 for d in "$2" "$3"; do test "$(readlink -e -- "$d")" = "$d"; done
 sample() {
-  names=$(docker top "$1" -eo comm)
-  if grep -Eq '^(torchrun|pt_elastic|python[0-9.]*|pt_main_thread|mpirun)$' <<<"$names"; then
+  processes=$(docker top "$1" -eo pid,comm) || exit 71
+  grep -Eq '^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]' <<<"$processes" || exit 71
+  if grep -Eq '^[[:space:]]*[0-9]+[[:space:]]+(torchrun|pt_elastic|python[0-9.]*|pt_main_thread|mpirun)[[:space:]]*$' <<<"$processes"; then
     echo busy
     exit 0
   fi
@@ -338,15 +355,14 @@ def confirm_container(task, host, cid):
     """Confirm the authorized container identity without requiring idle devices."""
     validate_cluster(task)
     require(host in task["cluster"]["hosts"], "unexpected recovery host")
-    inspect = _INSPECT + shlex.quote(task["execution"]["container"])
-    current = _container(task, json.loads(ssh(host, inspect + "\n")))
+    current = _container(task, json.loads(ssh(host, _inspect(task) + "\n")))
     require(current == cid, "container replaced since submission")
 
 
 def _probe(task, host):
     cluster, execution = task["cluster"], task["execution"]
     adapter = hardware_adapter(task)
-    inspect = _INSPECT + shlex.quote(execution["container"])
+    inspect = _inspect(task)
     cid = _container(task, json.loads(ssh(host, inspect + "\n")))
     args = [execution["inputs_dir"], execution["work_dir"]]
     probe = [

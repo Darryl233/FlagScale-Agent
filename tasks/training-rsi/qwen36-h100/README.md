@@ -12,8 +12,17 @@
 | 候选机器 | `10.8.1.105`、`10.8.1.106`、`10.8.1.155`、`10.8.2.151`、`10.8.1.137`、`10.8.1.23`、`10.8.1.40`、`10.8.1.170` |
 | 设备 | 每台 8 张 NVIDIA H100 80GB。运行前重新探测，按四机整组分配，同组完成基线、候选和配对验证。不足四台暂停，不抢占设备。 |
 | 基础镜像 | `flagscale/qwen-122b:20261202-h100-ssh`，镜像 ID 以 YAML 为准。`execution.python` 指定解释器。`framework.type: megatron` 使用 `framework.root` 下的 `framework.entry_module`。 |
-| 隔离容器 | 预期名称 `liyuzhuo-trainingrsi-clean`，以预检结果为准。需要独立部署，禁止复用挂载完整历史目录的容器。 |
+| 隔离容器 | 八台候选机均已部署非特权容器 `liyuzhuo-trainingrsi-clean`。以当次预检为准，禁止复用挂载完整历史目录的旧容器。 |
 | 共享存储 | 只读输入 `/public-nvme/flagscale/liyuzhuo/training-rsi-inputs`，本轮专用读写目录 `/public-nvme/flagscale/liyuzhuo/training-rsi-clean`。不得访问其他用户目录或干预已有作业。 |
+
+本任务的 `blend.json` 仍需另备完整多源清单。当前隔离容器和空工作目录已安排给独立的 HLE 性能任务。要运行本任务，须先准备独立的容器和空工作目录，并更新本任务 YAML。不可把其他任务的清单改名替代。
+
+### 当前容器的运行环境
+
+- 这些容器使用宿主机网络、独立 IPC、128 GiB 共享内存、无限制的 memlock 和本机 RDMA 设备。除两个共享子目录外，还需 NVIDIA 设备标记 `/dev/null:/var/run/nvidia-container-devices/all:ro`。本次部署中 `10.8.1.23` 与 `10.8.1.137` 使用 `runc`，其余六台使用 `nvidia`。各机均启用 `--gpus all`，常驻进程仅为 `sleep infinity`，不运行 SSH 服务。
+- `execution.python` 指向安装在新容器内的[线程兼容入口](container_python.py) `/opt/training-rsi/bin/python`，最终执行镜像内的 `/root/miniconda3/envs/flagscale-train/bin/python`。这组旧版 Docker 中普通 Python 可能无法创建线程。兼容入口仅对本进程及其子进程追加限制，让已被拒绝的 `clone3` 返回 `ENOSYS`，使 glibc 使用兼容的线程创建方式。重建容器后需在同一路径安装该文件并设置可执行权限，原镜像不包含此入口。
+- 模型定义与分词器已放在只读输入根的 `model/`，对应清单字段 `"tokenizer": "model"`。随机初始化不需要权重。语料及混合清单须单独确认，不能用下面的格式示例代替。
+- 容器启动和 GPU 可见性只能说明运行环境已就绪。完整预检还会核对入口、模型和数据。预检失败后再次运行时使用新的空探测目录。若 `init` 已写入账本，任务和部署未变时用 `resume`。如果更换过解释器或修改了任务书，使用新的实验根目录，保留原账本。
 
 ### 沿用本任务切换 CUDA 设备
 
@@ -41,7 +50,7 @@
 ## 首次使用
 
 1. 核实八台候选机中允许使用的机器和外部预留。`cluster.hosts` 只列有使用权的节点，本次从表中的八台机器选择四台。当前适配器没有接入集群调度器，空闲检测和同一 Mac 用户的互斥锁无法代表外部授权。
-2. 各候选机需要预先部署同名非特权容器，镜像摘要见任务书。容器内应能绑定本机 IP，使用 GPU、NVLink 和 RDMA，并能在选定的四机间建立训练连接。期望镜像内有 `/root/miniconda3/envs/flagscale-train/bin/python` 与 `/workspace/qwen3.5-122b-a10b/FlagScale/flagscale/train/megatron/train_qwen35.py`，支持任务所需的 HFTokenizerFS 和纯文本训练。启动程序不会创建、重启或清理容器。
+2. 各候选机需要预先部署同名非特权容器，镜像摘要见任务书。容器内应能绑定本机 IP，使用 GPU、NVLink 和 RDMA，并能在选定的四机间建立训练连接。确认 `execution.python` 能执行镜像内的 `/root/miniconda3/envs/flagscale-train/bin/python`，并核对 `/workspace/qwen3.5-122b-a10b/FlagScale/flagscale/train/megatron/train_qwen35.py` 支持任务所需的 HFTokenizerFS 和纯文本训练。启动程序不会创建、重启或清理容器。
 3. 仅绑定 `/public-nvme/flagscale/liyuzhuo` 下授权的两个共享子目录，宿主机和容器内使用相同绝对路径。`execution.inputs_dir` 只读，`execution.work_dir` 可写。每次独立实验使用新建的空工作目录和专属容器，跨机器看到同一份文件。禁止挂载父目录、历史输出、SSH 凭据或 Docker 套接字。每次运行有独立的 `<experiment_id>/<run_id>/` 目录。同一实验恢复时保留这些目录。
 4. 输入根目录包含 `blend.json`、模型与分词器目录、已授权的完整语料。清单由数据提供者确认，程序核对声明和可读性，不能从文件名推断语料是否完整。下例只说明字段，路径和权重必须替换为真实清单的全部条目。
 
