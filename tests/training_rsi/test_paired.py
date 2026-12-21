@@ -7,11 +7,11 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from flagscale_agent.tools.infra_rsi.adapters import ascend_pair
-from flagscale_agent.tools.infra_rsi.layouts import check_layout, make_plan
-from flagscale_agent.tools.infra_rsi.runner import ExperimentWorker
-from flagscale_agent.tools.infra_rsi.state import State, publish, read
-from flagscale_agent.tools.infra_rsi.task import load_task
+from flagscale_agent.tools.training_rsi.adapters import ascend_pair
+from flagscale_agent.tools.training_rsi.layouts import check_layout, make_plan
+from flagscale_agent.tools.training_rsi.runner import ExperimentWorker
+from flagscale_agent.tools.training_rsi.state import State, publish, read
+from flagscale_agent.tools.training_rsi.task import load_task
 
 LAUNCHER = """import sys,json,base64,hashlib
 from pathlib import Path
@@ -63,7 +63,9 @@ def paired(tmp_path):
             train=dict(system={}, model={}),
         ),
     )
-    task = yaml.safe_load((Path(__file__).parents[2] / "examples/infra_rsi/task.yaml").read_text())
+    task = yaml.safe_load(
+        (Path(__file__).parents[2] / "examples/training_rsi/task.yaml").read_text()
+    )
     task.pop("replay")
     task["cluster"] = dict(
         backend="ascend_pair", launcher=launcher.name, world_size=32, capacity_gib=32

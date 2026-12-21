@@ -3,17 +3,17 @@
 import os
 import sys
 
-from flagscale_agent.tools.infra_rsi.agent import AgentPolicy
+from flagscale_agent.tools.training_rsi.agent import AgentPolicy
 
 
 def test_dispatch(tmp_path, monkeypatch):
-    exe = tmp_path / "flagscale-rsi-worker"
+    exe = tmp_path / "flagscale-training-rsi-worker"
     exe.write_text(
         f"#!{sys.executable}\n"
         + """
 import json,os
 from flagscale_agent.react.agent import WorkerAgent
-from flagscale_agent.tools.infra_rsi.agent import worker_main
+from flagscale_agent.tools.training_rsi.agent import worker_main
 class Double:
     def __init__(self,cfg,_tool_registry):
         self.tools=_tool_registry

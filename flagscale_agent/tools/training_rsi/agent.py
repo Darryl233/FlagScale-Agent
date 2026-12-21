@@ -91,8 +91,8 @@ class AgentPolicy:
         from flagscale_agent.react.multi_agent.ledger import TaskLedger
         from flagscale_agent.react.multi_agent.spawn import SpawnWorkerTool
 
-        exe = shutil.which("flagscale-rsi-worker")
-        require(exe, "install this checkout to provide flagscale-rsi-worker")
+        exe = shutil.which("flagscale-training-rsi-worker")
+        require(exe, "install this checkout to provide flagscale-training-rsi-worker")
         key = digest(view)
         directory = self.root / "agents" / key
         ledger = TaskLedger(str(self.root / "ledger"))

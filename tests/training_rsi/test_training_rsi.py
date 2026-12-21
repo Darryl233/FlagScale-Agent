@@ -4,18 +4,18 @@ from pathlib import Path
 import pytest
 import yaml
 
-from flagscale_agent.tools.infra_rsi.__main__ import main
-from flagscale_agent.tools.infra_rsi.adapters import replay
-from flagscale_agent.tools.infra_rsi.agent import TrainingRSITool
-from flagscale_agent.tools.infra_rsi.controller import Controller
-from flagscale_agent.tools.infra_rsi.design import compose, peaks, predict, replay as step
-from flagscale_agent.tools.infra_rsi.layouts import check_layout, make_plan
-from flagscale_agent.tools.infra_rsi.runner import ExperimentWorker, Pending
-from flagscale_agent.tools.infra_rsi.state import Conflict, State, publish, read
-from flagscale_agent.tools.infra_rsi.task import load_task
-from flagscale_agent.tools.infra_rsi.verify import validate_run
+from flagscale_agent.tools.training_rsi.__main__ import main
+from flagscale_agent.tools.training_rsi.adapters import replay
+from flagscale_agent.tools.training_rsi.agent import TrainingRSITool
+from flagscale_agent.tools.training_rsi.controller import Controller
+from flagscale_agent.tools.training_rsi.design import compose, peaks, predict, replay as step
+from flagscale_agent.tools.training_rsi.layouts import check_layout, make_plan
+from flagscale_agent.tools.training_rsi.runner import ExperimentWorker, Pending
+from flagscale_agent.tools.training_rsi.state import Conflict, State, publish, read
+from flagscale_agent.tools.training_rsi.task import load_task
+from flagscale_agent.tools.training_rsi.verify import validate_run
 
-EXAMPLE = Path(__file__).resolve().parents[2] / "examples/infra_rsi/task.yaml"
+EXAMPLE = Path(__file__).resolve().parents[2] / "examples/training_rsi/task.yaml"
 
 
 @pytest.fixture

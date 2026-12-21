@@ -122,6 +122,6 @@ def export(state, out: Path):
         publish(
             rep / "README.md",
             f"# {label}\n\n在安装本版 FlagScale-Agent 的环境中，从此目录执行\n\n"
-            "```bash\npython -m flagscale_agent.tools.infra_rsi reproduce . --root ./fresh-run\n```\n",
+            "```bash\npython -m flagscale_agent.tools.training_rsi reproduce . --root ./fresh-run\n```\n",
         )
     return metrics

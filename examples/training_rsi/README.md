@@ -8,11 +8,11 @@
 
 ```bash
 root=$(mktemp -d)
-python -m flagscale_agent.tools.infra_rsi run examples/infra_rsi/task.yaml --root "$root/search"
-python -m flagscale_agent.tools.infra_rsi status "$root/search"
-python -m flagscale_agent.tools.infra_rsi resume "$root/search"
-python -m flagscale_agent.tools.infra_rsi export "$root/search" --out "$root/delivery"
-python -m flagscale_agent.tools.infra_rsi reproduce "$root/delivery/reproduce" --root "$root/fresh"
+python -m flagscale_agent.tools.training_rsi run examples/training_rsi/task.yaml --root "$root/search"
+python -m flagscale_agent.tools.training_rsi status "$root/search"
+python -m flagscale_agent.tools.training_rsi resume "$root/search"
+python -m flagscale_agent.tools.training_rsi export "$root/search" --out "$root/delivery"
+python -m flagscale_agent.tools.training_rsi reproduce "$root/delivery/reproduce" --root "$root/fresh"
 cat "$root/delivery/comparison/summary.md"
 ```
 
@@ -33,7 +33,7 @@ cat "$root/delivery/comparison/summary.md"
 [双机样例](ascend_pair.yaml)会启动真实训练。它适用于已配对的两个训练容器，每节点 16 个逻辑 NPU，控制器运行在 master。部署环境需有 `run_from_master.py` 及相邻的 `baseline/`、支持 `profile` 的昇腾性能采集 Skill 和对应的 Megatron 训练栈。这些由训练镜像提供。当前适配器面向两个独立文件系统，要求两端可写同名绝对路径。先按实际任务修改样例中的容量、预算与数值容差。控制器及训练端都要能读到对应版本的源码。
 
 ```bash
-python -m flagscale_agent.tools.infra_rsi run examples/infra_rsi/ascend_pair.yaml --root /root/experiments/rsi-pilot
+python -m flagscale_agent.tools.training_rsi run examples/training_rsi/ascend_pair.yaml --root /root/experiments/training-rsi-pilot
 ```
 
 - `model.spec`、`data.spec`、`update.spec` 和 `cluster.inventory` 可引用相对任务文件的 YAML。训练模板默认取启动器旁的 `baseline/train.yaml`，也可用 `cluster.template` 指定。模型和优化器约束合入 `train.model`，数据参数合入 `train.data`。模板、补丁和入口均为受信任的本地训练代码，只对可信任务执行。
@@ -70,4 +70,4 @@ search:
 
 源文本必须唯一匹配。程序在运行目录生成候选模块，验证实际加载的基础源码摘要，再记录各 rank 的补丁摘要。原始 checkout 保持不变。优化点可用 `requires` 和 `conflicts` 声明依赖和互斥，默认搜索单项与两项组合。微基准函数 `microbench.probe` 接受真实输入工厂、同步和数值比较回调，局部耗时单独记录。当前没有自动编译任意原生 kernel 的流程。
 
-在仓库根目录运行 `python -m pytest -q tests/infra_rsi` 可验证离线搜索、合约派发、模拟双机回执和异常恢复。
+在仓库根目录运行 `python -m pytest -q tests/training_rsi` 可验证离线搜索、合约派发、模拟双机回执和异常恢复。

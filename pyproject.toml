@@ -65,7 +65,7 @@ Homepage = "https://github.com/flagos-ai/FlagScale-Agent"
 
 [project.scripts]
 flagscale-agent = "flagscale_agent.cli:app_entry"
-flagscale-rsi-worker = "flagscale_agent.tools.infra_rsi.agent:worker_main"
+flagscale-training-rsi-worker = "flagscale_agent.tools.training_rsi.agent:worker_main"
 
 [tool.setuptools.packages.find]
 include = ["flagscale_agent*"]
