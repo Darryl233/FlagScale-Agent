@@ -25,4 +25,19 @@ $training-rsi 请读取 /path/to/brief.md，只做只读预检，不提交训练
 
 各角色通过本轮的 [`search/state.sqlite`](references/state.md) 关联优化点、方案和实验记录。`scripts/` 下的资源、测量、轨迹分析、预测和状态工具可独立调用，搜索方向和停止时机由主 Agent 在任务约束内决定。
 
+## 目录说明
+
+| 路径 | 用途 |
+| --- | --- |
+| [`SKILL.md`](SKILL.md) | 标准实验流程、Worker 派发和中断恢复 |
+| [`agents/`](agents/) | Skill 展示信息和默认启动提示 |
+| [`system_prompts/`](system_prompts/) | 公共原则及主 Agent、归因、方案设计、实验四个角色的系统提示 |
+| [`references/`](references/) | 工具用法、输入输出和示例 |
+| [`scripts/`](scripts/) | 供 Agent 按需调用的独立工具，分为以下五类 |
+| [`scripts/resources/`](scripts/resources/) | 探查设备、管理资源互斥锁 |
+| [`scripts/measurement/`](scripts/measurement/) | 核对工作量和数值，运行微基准，统计吞吐与 MFU |
+| [`scripts/profile/`](scripts/profile/) | 采集和查询轨迹，并行构建跨卡依赖图 |
+| [`scripts/prediction/`](scripts/prediction/) | 回放关键路径，估算显存峰值，计算预测误差 |
+| [`scripts/state/`](scripts/state/) | 记录并关联优化点、方案和实验，支持版本追溯 |
+
 [工具说明](references/tools.md) · [并行构图与回放](references/parallel-profile.md) · [本地回归测试](../../../tests/training_rsi/README.md)
