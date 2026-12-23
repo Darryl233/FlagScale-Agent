@@ -71,7 +71,7 @@ include = ["flagscale_agent*"]
 exclude = ["**/__pycache__", "**/__pycache__/**", "tests*"]
 
 [tool.setuptools.package-data]
-"flagscale_agent" = ["**/*.yaml", "**/*.yml", "**/*.md", "skills/training-rsi/scripts/**/*.py"]
+"flagscale_agent" = ["**/*.yaml", "**/*.yml", "**/*.md", "skills/*/scripts/**/*.py", "skills/*/scripts/**/*.cpp"]
 
 [tool.ruff]
 line-length = 100

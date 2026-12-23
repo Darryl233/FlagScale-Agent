@@ -31,6 +31,7 @@ from flagscale_agent.react.prompt import (
     resolve_src_tree,
 )
 from flagscale_agent.react.memory import Memory
+from flagscale_agent.react.multi_agent.contract import resolve_role
 from flagscale_agent.react.paths import get_memory_dir
 
 if TYPE_CHECKING:
@@ -71,8 +72,9 @@ class PromptBuilder:
 
     def __init__(self, skill_manager: "SkillManager"):
         self._skill_manager = skill_manager
-        spec = os.environ.get(SKILL_ROLE_ENV)
-        self._skill_role = load_skill_role(spec) if spec is not None else ""
+        self._pinned_role = os.environ.get(SKILL_ROLE_ENV)
+        self._worker = bool(os.environ.get("FLAGSCALE_TASK_ID"))
+        self.reset_skill_role()
         self._turn_count = 0
         # Live runtime gauges, populated by the agent before each refresh().
         # Keys (all optional): ctx_pressure (float 0..1+), evictable (int),
@@ -81,6 +83,71 @@ class PromptBuilder:
         # renders a gauge when its key is present — absent means "no data",
         # never a fabricated value.
         self.runtime_stats: Dict[str, object] = {}
+
+    def reset_skill_role(self):
+        """Restore the launch role when switching sessions. Never inherit another session's role."""
+        spec = self._pinned_role
+        self._skill_role = load_skill_role(spec) if spec is not None else ""
+        self.active_role_skill = None
+        self._worker_roles = {}
+        if spec and not self._worker:
+            self.activate_skill(spec.split("/")[0])
+
+    def role_metadata(self) -> dict:
+        return {"role_skill": self.active_role_skill} if self.active_role_skill else {}
+
+    def role_config(self, name: str) -> dict:
+        """Read the selected bundled manifest only. Overrides never supply system text."""
+        if self._worker or not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+            return {}
+        path = _BUILTIN_SKILLS / name / "SKILL.md"
+        if self._skill_manager.source_path(name) != path or path.resolve() != path:
+            return {}
+        metadata = self._skill_manager.get_meta(name).get("metadata")
+        config = metadata.get("flagscale") if isinstance(metadata, dict) else None
+        return config if isinstance(config, dict) and "main_role" in config else {}
+
+    def activate_skill(self, name: str) -> bool:
+        """Only the installed, selected Skill can opt in to automatic system text."""
+        config = self.role_config(name)
+        if not config:
+            return False
+        main = config["main_role"]
+        workers = config.get("worker_roles", [])
+        if not isinstance(main, str):
+            raise ValueError(f"Invalid main_role declaration for {name}")
+        if not isinstance(workers, list) or not all(
+            isinstance(r, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", r)
+            and r not in ("common", main) and not resolve_role({"role": r})
+            for r in workers
+        ):
+            raise ValueError(f"Invalid worker_roles declaration for {name}")
+        spec = f"{name}/{main}"
+        if self._pinned_role and self._pinned_role != spec:
+            return False
+        prompt = load_skill_role(spec)
+        worker_roles = {r: f"{name}/{r}" for r in workers}
+        for worker in worker_roles.values():
+            load_skill_role(worker)  # Validate the full declaration before changing state.
+        self._worker_roles = worker_roles
+        self._skill_role = prompt
+        self.active_role_skill = name
+        return True
+
+    def bind_worker_role(self, constraints: dict) -> dict:
+        """Resolve an explicit role before hashing the contract or starting a batch."""
+        roles = self._worker_roles
+        if not roles:
+            return constraints
+        role = constraints.get("role")
+        if isinstance(role, str) and role in roles:
+            spec = roles[role]
+            if constraints.get("skill_role", spec) != spec:
+                raise ValueError("Conflicting role and skill_role")
+            return {**constraints, "skill_role": spec}
+        if resolve_role(constraints) or constraints.get("skill_role") in roles.values():
+            return constraints
+        raise ValueError(f"Set constraints.role to one of: {', '.join(roles)}")
 
     def refresh(
         self,

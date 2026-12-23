@@ -242,6 +242,41 @@ class HistoryManager:
         else:
             self._messages.insert(0, {"role": "system", "content": content})
 
+    def pin_skill(self, name: str, content: str):
+        """Keep one rendered manual per active skill, separate from tool batches."""
+        for msg in self._messages:
+            if msg.get("_skill") == name:
+                if msg["content"] == content and not msg.get("_evicted"):
+                    msg["_pin"] = True
+                    return
+                # A new rendering (e.g. different parameters) supersedes this one.
+                msg.pop("_pin", None)
+                msg.pop("_skill")
+        self.append({"role": "user", "content": content, "_skill": name, "_pin": True})
+
+    def unpin_skill(self, name: str):
+        """Release the previous role's manual without altering the audit log."""
+        for msg in self._messages:
+            if msg.get("_skill") == name:
+                msg.pop("_pin", None)
+                msg.pop("_skill")
+
+    def restore_skill(self, name: str, content: str):
+        """Recover a pre-pin manual at its original index when the audit log has it."""
+        for msg in reversed(self._messages):
+            if msg.get("role") != "user":
+                continue
+            if msg.get("_evicted"):
+                index = msg.get("_ext_idx", 0)
+                if self.recall_from_full_log(index) != content:
+                    continue
+                self.recall_message(index, content)
+            if msg.get("_skill") == name or msg["content"] == content:
+                # Keep the original parameter rendering if one was saved.
+                msg.update(_skill=name, _pin=True)
+                return
+        self.pin_skill(name, content)
+
     def report_actual_tokens(self, input_tokens: int):
         """Feed back the actual input_tokens from the API response."""
         self._actual_input_tokens = input_tokens
@@ -375,8 +410,11 @@ class HistoryManager:
         if self._messages and self._messages[0].get("role") == "system":
             system_msg = self._messages[0]
 
-        # Preserve last N messages (these already exist in _full_log)
-        preserved = self._messages[-preserve_last_n:] if preserve_last_n > 0 else []
+        # Keep active manuals alongside the continuation, once even if in the tail.
+        tail_start = max(int(system_msg is not None), total - max(preserve_last_n, 0))
+        preserved = self._messages[tail_start:]
+        manuals = [m for m in self._messages[:tail_start]
+                   if m.get("_skill") and m.get("_pin")]
 
         # Build continuation + ack messages
         cont_msg = {"role": "user", "content": continuation_message}
@@ -404,7 +442,7 @@ class HistoryManager:
         self._index_offset = new_offset
 
         # Clear and rebuild _messages (presentation order)
-        cleared_count = total - (1 if system_msg else 0) - preserve_last_n
+        cleared_count = total - (1 if system_msg else 0) - len(preserved) - len(manuals)
         self._messages.clear()
 
         if system_msg:
@@ -412,6 +450,7 @@ class HistoryManager:
 
         # Continuation + ack first (macro context)
         self._messages.append(cont_msg)
+        self._messages.extend(manuals)
         self._messages.append(ack_msg)
 
         # Then preserved last N (micro context — LLM continues from here)
@@ -423,7 +462,7 @@ class HistoryManager:
 
         return {
             "cleared_count": cleared_count,
-            "preserved_count": preserve_last_n,
+            "preserved_count": len(preserved) + len(manuals),
             "new_offset": new_offset,
             "reset_count": self._reset_count,
         }
@@ -488,7 +527,7 @@ class HistoryManager:
         """Evict a message at the given external index.
 
         Can evict any message except:
-        - System prompt (index 0 if role=system)
+        - System prompt and pinned messages (including active skill manuals)
         - Already evicted messages
         - The last 4 messages (to keep recent context intact)
 
@@ -506,16 +545,10 @@ class HistoryManager:
             else:
                 return None
 
-        msg = self._messages[internal]
-        # Never evict system prompt
-        if msg.get("role") == "system":
-            return None
-        if msg.get("_evicted"):
-            return None
-        # Protect the last 4 messages (recent context)
-        if internal >= len(self._messages) - 4:
+        if not self._can_evict(internal):
             return None
 
+        msg = self._messages[internal]
         content = msg.get("content", "")
         tokens = _message_tokens(msg)
 
@@ -667,32 +700,30 @@ class HistoryManager:
         return True
 
 
+    def _can_evict(self, pos: int) -> bool:
+        """Use the same pin checks for suggestions, explicit indexes and paired swaps."""
+        msg = self._messages[pos]
+        if (msg.get("role") == "system" or msg.get("_pin") or msg.get("_evicted")
+                or pos >= len(self._messages) - 4):
+            return False
+        if msg.get("role") == "assistant" and _has_tool_use(msg):
+            peer = self._messages[pos + 1]
+            if peer.get("role") == "user" and peer.get("_pin"):
+                return False
+        if pos and msg.get("role") == "user" and _is_tool_result(msg):
+            peer = self._messages[pos - 1]
+            if peer.get("_pin") and _has_tool_use(peer):
+                return False
+        return True
+
     def get_evictable_indexes(self) -> List[int]:
         """Return external indexes of messages that can be evicted, in order.
 
-        All messages except system prompt, already-evicted, and last 4 are evictable.
+        Excludes system, pinned, already evicted and recent messages.
         Returns external indexes (_ext_idx) for use by the LLM.
         """
-        protected_tail = max(0, len(self._messages) - 4)
-        result = []
-        for i, msg in enumerate(self._messages):
-            if msg.get("_evicted"):
-                continue
-            if msg.get("role") == "system":
-                continue
-            # A genuine user turn carries _pin=True (set at the three entry
-            # points in agent.py). Losing one silently drops the operator's
-            # instruction, so it is never evictable. Harness-authored
-            # user-role messages (nudges, guard blocks, tool_results) are
-            # NOT pinned and remain evictable -- otherwise context could
-            # never be compressed.
-            if msg.get("_pin"):
-                continue
-            if i >= protected_tail:
-                continue
-            ext = msg.get("_ext_idx", i)
-            result.append(ext)
-        return result
+        return [msg.get("_ext_idx", i) for i, msg in enumerate(self._messages)
+                if self._can_evict(i)]
 
     def _extract_tool_info_for_index(self, index: int) -> tuple:
         """Extract tool_name and key input for a tool_result at internal position `index`.

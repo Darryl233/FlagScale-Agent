@@ -460,6 +460,25 @@ keywords: [xyz, training]
 
 在对话中使用 `load_skill('my-skill')` 加载。
 
+### 内置 Skill 的角色提示
+
+随包发布的 Skill 可以在 `SKILL.md` 的 YAML 头部声明主角色和 Worker 角色。
+
+```yaml
+metadata:
+  flagscale:
+    main_role: lead
+    worker_roles: [author, editor]
+```
+
+在该 Skill 的 `system_prompts/` 下提供非空的 `common.md`、`lead.md`、`author.md` 和 `editor.md`。用户在消息开头写 `$技能名` 并用空白隔开任务时，首次模型请求会包含公共提示和主角色提示。主会话在执行中调用 `load_skill` 也能激活声明，从下一次请求生效。手册正文保留在普通上下文，用户目录的同名覆盖文件不能提供系统提示。
+
+激活的 Skill 手册在普通上下文中独立保留。`evict` 会跳过手册，重置上下文和恢复会话时也会保留它。重复加载同一份手册不会增加副本。切换主角色所属的 Skill 后，原角色的手册可以被驱逐。按需读取的参考材料和同批其他工具的输出仍可释放。
+
+使用 `spawn_worker` 或 `dispatch_many` 时，在各自的 `constraints.role` 填写 `author` 或 `editor`。框架将角色解析为完整的 `skill_role` 并写入任务合同。Worker 加载公共提示和自己的角色提示。缺少角色或角色冲突时，派发会返回错误。原生审核角色和已指定完整角色的合同仍可使用。
+
+分布式训练优化的启动方式与角色分工见 [TrainingRSI 简介](flagscale_agent/skills/training-rsi/README.md)。
+
 ### 配置文件选项
 
 `~/.flagscale/agent.yaml` 的完整配置选项：

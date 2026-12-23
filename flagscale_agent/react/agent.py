@@ -294,6 +294,7 @@ class WorkerAgent:
 
         # ── Infrastructure ──
         self.skill_manager = _skill_manager or SkillManager(config.skill_dirs)
+        self._prompt_builder = PromptBuilder(self.skill_manager)
         self.tool_registry = _tool_registry or ToolRegistry()
 
         # Knowledge system
@@ -382,9 +383,6 @@ class WorkerAgent:
 
         # ── Command handler ──
         self._command_handler = CommandHandler(self)
-
-        # ── Prompt builder ──
-        self._prompt_builder = PromptBuilder(self.skill_manager)
 
         # ── Tool executor ──
         self._tool_executor = ToolExecutor(self)
@@ -763,7 +761,7 @@ class WorkerAgent:
         )
         
         # Knowledge and skill tools
-        self.tool_registry.register(LoadSkillTool(self.skill_manager))
+        self.tool_registry.register(LoadSkillTool(self.skill_manager, on_load=self._on_skill_loaded))
         self.tool_registry.register(LoadKnowledgeTool(self._knowledge_manager))
         
         # Memory and plan tools
@@ -808,7 +806,8 @@ class WorkerAgent:
         # spawn_worker is always registered: its OWN execute() refuses when the
         # env carries FLAGSCALE_TASK_ID, so a worker holding the tool can
         # never use it — the refusal is the invariant, not the registry.
-        self.tool_registry.register(SpawnWorkerTool(session_dir=self._session_dir))
+        self.tool_registry.register(SpawnWorkerTool(
+            session_dir=self._session_dir, bind_role=self._prompt_builder.bind_worker_role))
         # resume_child is the parent<->child dialogue channel: continue a
         # REJECTED/FAILED child (or, by adopting a dead-parent orphan, a
         # descendant) WITH A MESSAGE. Registered unconditionally like spawn —
@@ -834,7 +833,8 @@ class WorkerAgent:
         # Parent-only — a worker cannot fan out.
         if not is_worker():
             self.tool_registry.register(
-                DispatchManyTool(session_dir=self._session_dir))
+                DispatchManyTool(session_dir=self._session_dir,
+                                 bind_role=self._prompt_builder.bind_worker_role))
 
     def _build_proxies(self) -> dict[str, str]:
         proxies = {}
@@ -861,6 +861,28 @@ class WorkerAgent:
         )
 
     # ── System prompt ────────────────────────────────────────────────────────
+
+    def _on_skill_loaded(self, name: str):
+        previous = self._prompt_builder.active_role_skill
+        if self._prompt_builder.activate_skill(name):
+            if previous and previous != name:
+                self.history.unpin_skill(previous)
+            self._refresh_system_prompt(plan_context=self._build_plan_context(), bump_turn=False)
+        self._loaded_skills.add(name)
+
+    def _load_requested_skill(self, text: str):
+        """Resolve only explicit $skill invocations in the user's own leading position."""
+        if is_worker() or not isinstance(text, str):
+            return
+        match = re.match(r"^\s*\$([a-z0-9][a-z0-9_-]*)(?=\s|$)", text)
+        if not match or not self._prompt_builder.role_config(match[1]):
+            return
+        result = self.tool_registry.execute("load_skill", name=match[1])
+        # Keep the original task intact and the manual outside the system message.
+        if result.startswith("SUCCESS:"):
+            self.history.pin_skill(match[1], result)
+        else:
+            self.history.append({"role": "user", "content": result})
 
     def _refresh_system_prompt(self, memory_context: str = "",
                                plan_context: str = "", bump_turn: bool = True):
@@ -1127,6 +1149,7 @@ class WorkerAgent:
             self._session_dir, self._session_id,
             self.history.messages,
             loaded_skills=list(self._loaded_skills),
+            metadata=self._prompt_builder.role_metadata() if self._loaded_skills else {},
             completed=completed,
             session_summary=session_summary,
             session_input_tokens=self._session_input_tokens,
@@ -1229,6 +1252,7 @@ class WorkerAgent:
             self._periodic_save_payload = dict(
                 messages=payload,
                 loaded_skills=list(self._loaded_skills),
+                metadata=self._prompt_builder.role_metadata() if self._loaded_skills else {},
                 session_input_tokens=self._session_input_tokens,
                 session_output_tokens=self._session_output_tokens,
                 turn_count=self.turn_count,
@@ -1257,7 +1281,7 @@ class WorkerAgent:
                 "completed": False,
                 "messages": payload["messages"],
                 "loaded_skills": payload["loaded_skills"],
-                "metadata": {},
+                "metadata": payload.get("metadata", {}),
                 "session_input_tokens": payload["session_input_tokens"],
                 "session_output_tokens": payload["session_output_tokens"],
                 "turn_count": payload["turn_count"],
@@ -1972,6 +1996,7 @@ class WorkerAgent:
             # HistoryManager.get_evictable_indexes). Harness-authored
             # user-role messages (nudges, guard blocks) stay evictable.
             self.history.append({"role": "user", "content": user_input, "_pin": True})
+            self._load_requested_skill(user_input)
             try:
                 self._react_loop()
             except KeyboardInterrupt:
@@ -2107,6 +2132,7 @@ class WorkerAgent:
                 ),
                 "_pin": True,
             })
+        self._load_requested_skill(query)
         try:
             self._react_loop()
         except Exception:
@@ -2163,6 +2189,8 @@ class WorkerAgent:
         the worker's resume path share one loader. The caller is responsible for
         having bound self._session_dir correctly before calling.
         """
+        # Replace the previous session, including its pinned instructions.
+        self.history.clear()
         # Restore _full_log from conversation_full.json if it exists (preserves
         # the complete audit trail across /reload and hard resets).
         session_dir = self._session_dir
@@ -2187,7 +2215,9 @@ class WorkerAgent:
         for msg in messages:
             if msg.get("role") == "system":
                 continue
-            if full_log_seeded:
+            # A periodic checkpoint can extend beyond the last turn-end
+            # audit log. Keep these indexes occupied on the next append.
+            if full_log_seeded and msg.get("_ext_idx") != len(self.history._full_log) + 1:
                 self.history._messages.append(msg)
                 msg["_ext_idx"] = msg.get("_ext_idx", len(self.history._full_log))
             else:
@@ -2195,15 +2225,23 @@ class WorkerAgent:
         self._session_input_history = data.get("session_input_history", [])
         self.turn_count = data.get("turn_count", len(self._session_input_history))
         loaded = data.get("loaded_skills", [])
+        self._loaded_skills = set()
+        if getattr(self, "_prompt_builder", None) is not None:
+            self._prompt_builder.reset_skill_role()
+        role_skill = (data.get("metadata") or {}).get("role_skill")
         self._session_input_tokens = data.get("session_input_tokens", 0)
         self._session_output_tokens = data.get("session_output_tokens", 0)
         for skill_name in loaded:
             try:
                 content = self.skill_manager.load(skill_name)
-                if content:
-                    self._loaded_skills.add(skill_name)
             except Exception:
-                pass
+                continue
+            if not content:
+                continue
+            self._loaded_skills.add(skill_name)
+            if skill_name == role_skill and self._prompt_builder.activate_skill(skill_name):
+                manual = f"SUCCESS: Skill '{skill_name}' loaded.\n\n{content}"
+                self.history.restore_skill(skill_name, manual)
         self._refresh_system_prompt()
 
     def _restore_session(self, data: dict, session_dir: str):
@@ -2273,10 +2311,12 @@ class WorkerAgent:
         # workers would nest under a stale sibling session directory instead of
         # the restored one. Re-register under the restored dir; spawn/resume are
         # always present, dispatch_many only for a non-worker (mirrors __init__).
-        self.tool_registry.register(SpawnWorkerTool(session_dir=session_dir))
+        self.tool_registry.register(SpawnWorkerTool(
+            session_dir=session_dir, bind_role=self._prompt_builder.bind_worker_role))
         self.tool_registry.register(ResumeChildTool(session_dir=session_dir))
         if not is_worker():
-            self.tool_registry.register(DispatchManyTool(session_dir=session_dir))
+            self.tool_registry.register(DispatchManyTool(
+                session_dir=session_dir, bind_role=self._prompt_builder.bind_worker_role))
 
         # Clean up the empty new session dir if it's different. The emptiness
         # predicate must ignore dotfiles (the lock file lives there) AND empty
@@ -3603,8 +3643,10 @@ class WorkerAgent:
         """
         if not tool_results:
             return
-        if len(tool_results) == 1:
-            self.history.append(tool_results[0])
+        if len(tool_results) == 1 or all(tr.get("role") == "tool" for tr in tool_results):
+            # OpenAI needs a separate result for each tool_call_id.
+            for tr in tool_results:
+                self.history.append(tr)
         else:
             # Merge all tool_result blocks into one user message
             merged_content = []

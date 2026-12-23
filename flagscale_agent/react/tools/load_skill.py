@@ -32,13 +32,16 @@ class LoadSkillTool(Tool):
         "additionalProperties": True,
     }
 
-    def __init__(self, skill_manager):
+    def __init__(self, skill_manager, on_load=None):
         self._skill_manager = skill_manager
+        self._on_load = on_load
 
     def execute(self, **kwargs) -> str:
         name = kwargs.pop("name")
         try:
             content = self._skill_manager.load(name, **kwargs)
+            if self._on_load is not None:
+                self._on_load(name)
             return f"SUCCESS: Skill '{name}' loaded.\n\n{content}"
         except Exception as e:
             return f"ERROR: loading skill '{name}': {e}"

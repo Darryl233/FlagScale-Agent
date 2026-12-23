@@ -22,7 +22,6 @@ Handles single and batch tool execution with:
 - Parallel execution with display
 - Tool result caching within a turn
 - File read/write tracking
-- Skill auto-loading on load_skill
 """
 
 from __future__ import annotations
@@ -215,7 +214,7 @@ class ToolExecutor:
     1. Pre-checks (guards, confirmation)
     2. Deduplication and batch capping
     3. Parallel execution with display
-    4. Post-execution tracking (skills, cache)
+    4. Result caching
     """
 
     def __init__(self, agent: "WorkerAgent"):
@@ -273,25 +272,8 @@ class ToolExecutor:
                 err_detail = first_line.split(":", 1)[-1].strip() if ":" in first_line else first_line
         display.tool_done(tool_name, elapsed, detail=err_detail, error=error)
 
-        # Post-execution tracking
-        result = self._post_execute(tool_name, arguments, result, error)
-
         # Cache for this turn
         agent._tool_call_cache[cached_key] = result
-        return result
-
-    def _post_execute(self, tool_name: str, arguments: dict, result: str, error: bool) -> str:
-        """Handle post-execution side effects (tracking, skill loading, etc.)."""
-        agent = self._agent
-
-
-
-        # Track load_skill side effects
-        if tool_name == "load_skill" and not error:
-            skill_name = arguments.get("name", "")
-            if skill_name not in agent._loaded_skills:
-                agent._loaded_skills.add(skill_name)
-
         return result
 
     def _execute_parallel(self, tool_calls: list[dict]) -> list[str]:
@@ -360,6 +342,12 @@ class ToolExecutor:
             display.parallel_tool_update(idx_to_line[idx], elapsed, error, detail)
             return result
 
+        # A load can change session-local role bindings. Resolve loads in
+        # request order before a sibling spawn snapshots the active roles.
+        for i, tc in to_run:
+            if tc["name"] == "load_skill":
+                results[i] = _run_quiet(i, tc)
+        to_run = [(i, tc) for i, tc in to_run if tc["name"] != "load_skill"]
         if not to_run:
             display.parallel_tools_finish()
             return results

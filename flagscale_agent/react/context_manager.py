@@ -72,7 +72,7 @@ class ContextManager:
             # Evict the message (history generates placeholder locally)
             result = self.history.evict_message(idx)
             if result is None:
-                errors.append(f"index {idx}: not evictable (already evicted, system prompt, protected tail)")
+                errors.append(f"index {idx}: not evictable (pinned, already evicted, system prompt, protected tail)")
                 continue
 
             content = result["content"]

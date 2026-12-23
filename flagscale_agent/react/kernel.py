@@ -1505,11 +1505,18 @@ class AgentKernel:
                         _seen_post_injects.add(msg_key)
                         post_verdicts.append(verdict)
 
-                tool_results = [
-                    d.format_tool_result_fn(tc["id"], r)
-                    for tc, r in zip(tool_calls, results)
-                ]
+                # Keep manuals independent of the evictable tool-use/result
+                # pair, including other (potentially large) results in a batch.
+                tool_results = []
+                manuals = {}
+                for tc, r in zip(tool_calls, results):
+                    if tc["name"] == "load_skill" and r.startswith("SUCCESS:"):
+                        manuals[tc["arguments"]["name"]] = r
+                        r = r.partition("\n")[0]
+                    tool_results.append(d.format_tool_result_fn(tc["id"], r))
                 d.append_tool_results_fn(tool_results)
+                for name, content in manuals.items():
+                    d.history.pin_skill(name, content)
 
                 # Apply deferred pre-guard verdicts AFTER tool_results are in history,
                 # so inject/block messages don't break tool_use → tool_result pairing.

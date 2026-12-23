@@ -1,78 +1,115 @@
-# TrainingRSI 工具使用说明
+# 独立工具用法
 
-## 本地命令
+以下路径变量 `s` 指向当前 Skill 的 `scripts` 目录。每个文件可以单独拷贝。命令行脚本用 `python3 "$s/类别/文件名.py" --help` 查看参数。示例中的变量由调用者设置。Python 函数示例需把相应文件放在 Python 导入路径中。
 
-`cli` 为 Skill 下 `scripts/run.py` 的绝对路径，`task` 为本次外部 YAML 的绝对路径，`root` 为独立工作目录。下表中的 `exp` 表示 `$root/search`。从原生会话通过 `shell` 调用 Python 命令。命令结束即返回，不调用模型。
+## 查看设备和容器
 
-| 操作 | 命令 | 输出或副作用 |
-|---|---|---|
-| 预检 | `python "$cli" preflight "$task" --root "$root/probe"` | 适用于支持预检的执行方式，只读探测，不提交训练 |
-| 初始化 | `python "$cli" init "$task" --root "$exp"` | 新目录冻结输入和资源，创建账本，不提交训练 |
-| 状态 | `python "$cli" status "$exp"` | 启动次数、设备小时、未决运行 pending、未完成请求 unfinished、结果 |
-| 当前快照 | `python "$cli" snapshot "$exp"` | 输出当前任务、限制、观测、方案、反馈、对照和证据路径 |
-| 定向快照 | `python "$cli" snapshot "$exp" --json "$job"` | job 为工作单 JSON。可以重定向到本次工作单的独立文件 |
-| 单项操作 | `python "$cli" apply "$exp" --file "$request"` | request 为实验目录内的普通 JSON 文件。也可用 `--json "$json"` |
-| 恢复 | `python "$cli" resume "$exp"` | 续办已有请求，包括其中尚未完成的配对。无未决请求时只检查初始化与状态 |
-| 导出 | `python "$cli" export "$exp" --out "$root/delivery"` | 已结束的实验导出至新目录 |
-| 独立复跑 | `python "$cli" reproduce "$root/delivery/reproduce" --root "$root/fresh"` | 核对交付包摘要与配置，在新目录执行一次复跑 |
+```bash
+python3 "$s/resources/probe_devices.py" --nvidia --rdma
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$host" python3 - --nvidia --rdma < "$s/resources/probe_devices.py"
+python3 "$s/resources/probe_devices.py" --container "$container"
+```
 
-命令返回码 0 表示工具完成。检查 JSON 中的 `valid`、`reason`、`deferred` 和 `outcome` 判断实验结果。返回码 1 表示结束时报告阻塞，2 表示输入、环境、权限或未决作业需要处理。耗时长的命令可使用原生后台 shell 和 `shell_jobs` 查询。先检查原进程、`status` 与回执，状态未知时禁止换编号重提。旧版任务目录和复跑包用创建它们的版本恢复。新旧版本不能同时申请设备。
+按选项调用本机工具。`devices`、`compute`、`topology`、`container` 各自保留退出码、标准输出、错误输出或启动异常。`container.stdout` 是 Docker 返回的 JSON，包含容器 ID、镜像 ID、运行状态、特权标记和挂载。`rdma` 是各端口状态文件的读数。缺失工具、空读数或单次采样不能证明空闲、可用带宽或使用权。其他后端可直接用厂商工具和调度器。
 
-## 任务与快照
+## 本机设备互斥
 
-任务书使用 `schema_version: 2`。启动前按下表核对环境。工具只接受已安装的适配器及其支持的组合。任务书不能指定新的工具代码，也不能扩大本地授权范围。
+```bash
+python3 "$s/resources/device_lease.py" show --directory "$work" --owner "$ticket" "$uuid_a" "$uuid_b"
+python3 "$s/resources/device_lease.py" acquire --directory "$work" --owner "$ticket" "$uuid_a" "$uuid_b"
+```
 
-| 字段 | 用途 |
-|---|---|
-| `hardware` | `type` 选择设备接口，`model` 指定型号。按设备接口填写互联要求和计算 MFU 用的单卡峰值 `bf16_peak_tflops_per_device` |
-| `cluster` | `world_size` 为总 rank 数，`devices_per_node` 为每机设备数，`capacity_gib` 为单卡上限或按 rank 排列的上限。按需提供授权节点池 `hosts` |
-| `execution` | `type` 选择提交方式，另填该方式所需的运行环境、挂载目录或启动器 |
-| `framework` | `type` 选择训练参数和回执格式，另填框架根目录和入口模块，或指定受信任的训练模板 |
+`work` 为已存在的本地目录。每笔申请使用唯一 `ticket` 和全部物理设备 ID。`acquire` 在同一 SQLite 事务中完成整组申请，同目录、同编号、同一组可重复申请。冲突时不占用部分设备。`show` 只报告所查 ID 的 `free`、`owned` 或 `busy`。共享库 `~/.flagscale/training-rsi/locks/devices.sqlite` 沿用原有 UUID 锁，不受会话目录影响。作用域为同一提交机和用户，无法替代外部调度或跨主机互斥。锁不会自动过期。确认所有节点都已退出后，使用原参数显式释放。
 
-`snapshot` 分别返回这四部分的可见信息。换设备或运行环境时使用新任务目录，重新预检、建立参考并测量基线。恢复沿用账本中冻结的输入和已绑定资源。不要修改旧账本或将跨环境结果视为配对数据。
+```bash
+python3 "$s/resources/device_lease.py" release --directory "$work" --owner "$ticket" "$uuid_a" "$uuid_b"
+```
 
-- 其余必填字段为 `task_id`、`model`、`data`、`initial_state`、`update`、`numerics` 和 `measurement`。可用 `model.spec`、`data.spec`、`update.spec`、`cluster.inventory` 引用受信任的 YAML。相对路径以任务文件为基准。可选 `guide` 为同目录 Markdown 文件名，首次加载时冻结。
-- `measurement.smoke_updates` 指定检查步数。`warmup_updates` 与 `timed_updates` 指定正式预热和计时长度，可另配短窗口 `measurement.screen`。`pairs` 和 `min_delta_ms` 是配对次数与最小步时差。
-- `budget.max_runs`、`wall_minutes`、`device_hours` 限制次数、分钟和设备小时。`search.estimate_s` 和 `timeout_s` 是单次预算估计和执行或查询时限。快照的 `limits` 和 `used` 提供限制与用量。
-- 工作单可含 `id`、`role`、`goal`、`plan_id`、`run_id`。用 `read_file` 读取快照 `files` 中的实际路径。键包括 `task/guide.md`、`config/<plan_id>`、`trace/<run_id>`、`history/<id>` 和 `source/<模块名>`。事件预览只显示部分条目。
-- `search.sources` 为只读源码，`search.editable_modules` 和 `search.patches` 声明可修改的模块副本和已有补丁。`source` 指向 Python 文件，`extra_gib` 按全局 rank 提供额外显存上界。补丁只能在授权隔离环境中运行。
+## 远端执行与回执
 
-## 原生派发接口
+可以直接经 SSH 调用调度器、容器命令或远端 Shell。下例在一个已授权的远端工作目录下创建独占目录并记录一次命令的输出。将路径和命令换成对应环境的值。多节点共享存储上为各节点使用不同的目录。长作业优先使用有持久作业 ID 的调度器。
 
-1. 用 `spawn_worker` 创建单个合同，或把独立合同放入 `dispatch_many` 的 `specs`，按需设置 `degree`。每份合同都设 `goal`、`constraints.skill_role`、`constraints.writable`、`inputs`、`output_ptr`、`acceptance`、`deadline_minutes`。角色名见 Skill 入口。不要用 `constraints.role` 传递 Skill 角色。
-2. 为每份工作单单独建目录。用 `inputs` 中的 `{"kind":"path","value":"绝对路径"}` 传定向快照、工具说明和必要证据。用 `kind=value` 传输出格式和授权边界。将可写范围限定到本单输出目录，`output_ptr` 指向其中的新 JSON 文件。指定独立验收命令，检查 JSON 结构、任务和证据编号。不要把工作单或产物文本直接插入 shell 命令。
-3. Worker 通过 `write_file` 写入产物，用 `report_result` 提交 `summary` 和 `files_written`。建议产物包含操作建议和依据，证据不足可报告缺口。Worker 不写实验账本。原生合同约束不构成操作系统沙箱。
-4. 单个任务用 `poll_tasks(action="check", task_id=...)` 验收。并发任务用 `dispatch_many(action="poll", dispatch_id=...)` 轮询至完成，按返回的文件指针检查结果。失败或被拒绝的任务可用 `resume_child` 附消息续办。父会话核对产物后，另建请求文件提交。不要直接执行未审查的 Worker 输出。
+```bash
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$host" 'sh -s' <<'REMOTE'
+set -eu
+umask 077
+cd /path/to/authorized/work
+mkdir unique-job-and-node
+cd unique-job-and-node
+printf '%s\n' "$$" > shell.pid
+rc=0
+/path/to/command > stdout.log 2> stderr.log || rc=$?
+printf '%s\n' "$rc" > exit.tmp
+mv exit.tmp exit.code
+exit "$rc"
+REMOTE
+```
 
-## apply 请求
+查询原作业 ID、对应节点的日志和 `exit.code`。前台 SSH 可能随连接中断。PID 会复用，不能仅凭 PID 判断进程身份。无退出文件时作业状态未知。
 
-一次只接受一个 JSON 对象。公共字段为唯一 `id`（1 至 80 位字母、数字、下划线或连字符）、`action` 和非空 `reason`。可附 `task_id` 核对任务。相同编号和相同内容重试复用原结果，已拒绝的请求修正后用新编号。存在未决请求时先恢复。原生子进程只可调用查询命令。
+## 逐步日志与统计
 
-| action | 附加字段与返回值 |
-|---|---|
-| `layout` | `layout` 包含 `tp, pp, cp, ep, etp, mbs` 六个正整数。支持时可附顶层 `edits` 使用 `execution_options`，初筛禁用补丁。只保存方案并返回 `plan_id` |
-| `measure` | `plan_id` 与 `kind`，返回一次运行的 `run_id`、有效性和观测。见下表 |
-| `baseline` | `plan_id` 必须通过初筛，且已尝试的不同布局数达到 `limits.min_layouts`。写入一次，不做排序或额外复测 |
-| `attribute` | `plan_id, run_id, points`，可附 `measurement_request`。返回机会编号列表 `opportunities` |
-| `design` | 已测父方案 `plan_id`、同一父方案的 `opportunities` 编号、`edits` 和 `validation`。返回方案编号与显存预测，证据不足时返回 `deferred` |
-| `compare` | `control` 与 `candidate` 是两个不同方案的编号。`purpose` 为 `baseline_tie`（短窗口）、`candidate` 或 `delivery`（正式窗口）。按任务指定对数交替执行 AB、BA。返回 `series_id`、逐对步时、噪声与 `stable`，不改变最佳方案 |
-| `promote` | `plan_id` 与 `series_ids`。要求提供相对冻结基线和当前最佳的稳定 `candidate` 对照，二者相同只需一组 |
-| `finish` | `outcome=stable_speedup` 需指定已晋升的 `plan_id`、相对基线的稳定 `delivery` 对照 `series_id` 和之后的有效复跑 `run_id`。`baseline_only` 需指定基线和有效复跑。`blocked_原因` 只填结果和公共字段，原因用小写英文与下划线。不会补跑或回退 |
+```bash
+python3 "$s/measurement/megatron_steps.py" < train.log > steps.jsonl
+python3 "$s/measurement/performance.py" --first "$start" --last "$end" --peak "$device_peak" < steps.jsonl
+```
 
-| measure.kind | 输入约束 |
-|---|---|
-| `smoke` | 可运行性检查，不产生性能结论 |
-| `screen_reference` | 从未打补丁的初始布局采集短数值参考。通过后冻结，同一窗口覆盖全程时也用于正式测量 |
-| `screen` | 对初始布局做短测量，逐步核对短参考 |
-| `profile` | 已通过初筛或试跑的方案。可附 `capture`，含 `global_ranks, skip_steps, steps`，窗口限于预热后计时区间。补采可附同方案的 `follow_up_of` 运行编号 |
-| `trial` | 对显存校验通过的设计方案做一次短测量，记录预测残差 |
-| `reference` | 有独立短窗口时，显式指定短参考原方案采集完整正式参考。通过后冻结 |
-| `reproduce` | 用完整正式参考对指定的已测方案复跑一次，不改变交付状态 |
+`megatron_steps.py` 从单个日志流提取实际存在的 iteration、consumed、samples、step_ms、tflops_per_gpu、loss、nan 等字段。日志同时提供 skipped 和 nan 计数时才生成 `skipped`。使用逐步日志，区间均值不能还原单步。工具不推断样本身份或有效 token。
 
-`points` 每项用唯一 `name`，填写 `source`（本次事件键或整次运行编号）、`observation`、`hypothesis`、`conditions`、`level`（distributed、model、kernel）和 `type`（memory、schedule、compute）。`requires`、`conflicts` 为机会名称数组。空数组可附补测请求，格式为 `capture` 的三个字段加 `reason`。
+`performance.py` 可直接读任意来源的逐步 JSON Lines，按 `iteration` 闭区间计算。时间来自 `step_ms` 之和或显式传入的同窗口墙钟 `--elapsed-ms`。每步提供有效 `tokens` 时输出 `tokens_s`。`--peak` 指单卡对应精度 TFLOP/s，配合窗口内 `tflops_per_gpu` 算术平均计算 `mfu_percent`。该脚本只统计提供的测量，独立核对样本和语义。
 
-`design` 的 `edits` 只写相对父方案的变化。有 `execution_options` 时，可用顶层 `layout` 改变六轴，且要给出 `estimate`，包含按 rank 排列的 `peak_gib`、整步 `step_ms`、`uncertainty_ms` 和推导依据 `basis`。其他框架适配器依据授权开销上界和证据估算。已有补丁写入 `edits.patch`。新改动用顶层 `module` 和 `replacement` 提供授权模块名及完整替换文本，不同时指定已有补丁。
+## 配对步时统计
 
-## 核对结果
+每对按实际执行顺序输入两份测量，A 表示对照，B 表示候选，`ms` 为每次独立测量的平均步时。比较前核实设备、窗口、每步有效工作量和数值条件一致。
 
-`task.json`、`facts/cluster.json`、`plans/`、`orders/` 和 `runs/<run_id>/receipt.json` 保存冻结输入、资源、方案、运行单和回执。导出的 `history/requests.jsonl` 与 `history/turns.jsonl` 按请求编号对应输入与结果。`comparison/summary.md` 和 `comparison/metrics.json` 汇总已验证结果。交付通过后才有 `reproduce/`。
+```bash
+python3 "$s/measurement/paired_stats.py" <<'JSON'
+[
+  [{"id":"a1","arm":"A","ms":12},{"id":"b1","arm":"B","ms":7}],
+  [{"id":"b2","arm":"B","ms":9},{"id":"a2","arm":"A","ms":8}]
+]
+JSON
+```
+
+输出逐对 A 减 B 的步时差、各自均值与极差。步时降幅使用 A 的均值作分母，等工作量吞吐增幅使用 B 的均值作分母。工具不指定对数、顺序或收益阈值。
+
+## 使用 measurement/batch_identity.py 采集样本和掩码
+
+```python
+from batch_identity import sample_rows, merge_batches
+
+rows = sample_rows(cpu_batch, seq_length)
+# replicas 为同一次更新收集的 (数据并行 rank, 此 rank 按微批顺序拼接的 rows) 列表
+identity = merge_batches(replicas, dp=dp, micro_batch=mb, micro_batches=count)
+```
+
+`sample_rows` 需要 NumPy 和尚未分片的 CPU 张量。输入键为 `tokens`、`labels`、`loss_mask`、`position_ids`，形状均为 [batch, sequence]，掩码为二值。逐行计算内容与掩码摘要。`merge_batches` 只适用于按微批、DP rank、本地行连续分配的管线，校验副本一致性并去重。其他形状、加权掩码或数据分发规则应按真实语义独立观测。输入侧摘要无法证明后续变换和最终掩码正确。
+
+## 对照两次更新轨迹
+
+把同一步的实测字段写在同一行。示例只展示数据格式，所用字段由调用者指定。
+
+```json
+{"iteration":1,"skipped":false,"loss":1.23,"samples":8,"tokens":400,"sample_id":"...","mask_id":"..."}
+```
+
+```bash
+python3 "$s/measurement/compare_updates.py" reference.jsonl other.jsonl \
+  --first "$first" --last "$last" --metric loss --atol "$atol" --rtol "$rtol" \
+  --equal samples tokens sample_id mask_id
+```
+
+两份文件均应恰好覆盖含预热的指定范围。按步检查连续性、未跳步、`--equal` 列出的字段完全一致、指标有限及绝对误差不超过 `atol + rtol × |reference|`。可换指标或增加任意身份字段。返回 0 表示所查字段一致且误差在容差内，1 表示存在差异，2 表示输入缺失或无效。输出每步差异和最大绝对误差。
+
+## 局部微基准
+
+将 `measurement/microbench.py` 放入导入路径。传入同一输入条件下的两个可调用对象。
+
+```python
+from microbench import probe
+
+stats = probe(original, candidate, inputs, compare, synchronize,
+              signature=shape, warmup=warmup, repeats=repeats)
+```
+
+`inputs()` 返回 `(args, kwargs)`，每次交替顺序，复制输入并调用 `synchronize()`。`compare(a,b)` 在不等价时抛错或返回假。可传入 `clone` 及提供 `reset()`、`peak_bytes()` 的 `workspace`。输出中位数和原始样本，不外推整步收益。

@@ -15,6 +15,7 @@
 """Skill manager — load and parse SKILL.md files."""
 
 import os
+from pathlib import Path
 
 from typing import Dict, List, Optional, Tuple
 
@@ -119,6 +120,11 @@ class SkillManager:
             return meta
         except Exception:
             return {}
+
+    def source_path(self, name: str) -> Optional[Path]:
+        """Return the selected SKILL.md after overrides, without resolving symlinks."""
+        path = self._scan().get(name)
+        return Path(path).absolute() if path else None
 
     def _parse_file(self, path: str) -> Tuple[dict, str]:
         """Read a SKILL.md and split YAML frontmatter from body."""

@@ -193,3 +193,62 @@ assert not result.startswith("ERROR"), result
     result = PollTasksTool(ledger=ledger).execute(action="check", task_id=child.task_id)
     assert "PASSED" in result, result
     check_child("continue")
+
+
+def test_three_native_workers_append_to_shared_db(tmp_path, monkeypatch, module):
+    """A fixed fixture per role, using the native dispatch subprocess and report_result."""
+    store = module("records")
+    shared = tmp_path / "search"
+    shared.mkdir()
+    db = shared / "state.sqlite"
+    store.create(db, "native")
+    store.append(
+        db, "native", dict(kind="plan", id="base", data={}), author="main", write_id="original"
+    )
+    worker = tmp_path / "writer"
+    worker.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, subprocess, sys
+from pathlib import Path
+from unittest.mock import Mock
+from flagscale_agent.react.agent import WorkerAgent
+from flagscale_agent.react.config import AgentConfig
+
+agent=WorkerAgent(AgentConfig(provider="openai",api_key="unused"),_provider=Mock())
+out=Path(os.environ["FLAGSCALE_OUTPUT_DIR"])/"out.json"
+role=os.environ["FLAGSCALE_SKILL_ROLE"].split("/")[1]
+kind={"attribution":"point","design":"plan","experiment":"run"}[role]
+row=dict(kind=kind,id=role,data={"file":str(out)},links={"origin":["plan/base@1"]})
+script=Path(__file__).parent/"records.py"
+db=out.parent.parent/"search"/"state.sqlite"
+receipt=subprocess.check_output([sys.executable,str(script),"--db",str(db),"--task","native",
+    "append","--author",role,"--write-id",os.environ["FLAGSCALE_TASK_ID"]],text=True,input=json.dumps(row))
+out.write_text(receipt)
+result=agent.tool_registry.execute("report_result",summary="recorded",files_written=[str(out),str(db)])
+assert not result.startswith("ERROR"),result
+"""
+    )
+    worker.chmod(0o700)
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    monkeypatch.setenv("FLAGSCALE_HOME", str(tmp_path / ".flagscale"))
+    monkeypatch.delenv("FLAGSCALE_TASK_ROLE", raising=False)
+    monkeypatch.delenv("FLAGSCALE_TASK_ID", raising=False)
+    ledger = TaskLedger(str(tmp_path / "tasks"))
+    spawn = SpawnWorkerTool(
+        agent_bin=str(worker), ledger=ledger, session_dir=str(tmp_path / "session")
+    )
+    jobs = []
+    for role in ("attribution", "design", "experiment"):
+        child = spec(tmp_path / role, skill_role=f"training-rsi/{role}")
+        child["constraints"]["writable"].append(str(shared))
+        jobs.append(child)
+    results = dispatch_many(
+        jobs, spawn=spawn, ledger=ledger, wait=True, poll_interval=0.05, max_wait_s=20
+    )
+    assert all(r.passed for r in results), results
+    refs = {json.loads(Path(r.output_ptr).read_text())["refs"][0] for r in results}
+    snapshot = store.read(db, "native")
+    assert snapshot["revision"] == 4
+    assert refs == {"run/experiment@1", "point/attribution@1", "plan/design@1"}
+    assert refs == {r["ref"] for r in snapshot["records"] if r["author"] != "main"}

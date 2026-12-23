@@ -683,8 +683,9 @@ class SpawnWorkerTool(Tool):
                     "dirs; output_ptr must be inside one of them), forbidden "
                     "(list[str]), max_minutes (number), reviewer (bool; set "
                     "true for a read-only review task so its contract carries "
-                    "the reviewer-discipline lines), skill_role (optional "
-                    "built-in skill/role system prompt, independent of role)."
+                    "the reviewer-discipline lines). For a skill with worker "
+                    "roles, set role to its declared worker name. skill_role "
+                    "also accepts a fully qualified built-in skill/role."
                 ),
             },
             "acceptance": {
@@ -737,7 +738,8 @@ class SpawnWorkerTool(Tool):
     def __init__(self, agent_bin: Optional[str] = None,
                  ledger: Optional[TaskLedger] = None,
                  tasks_dir: Optional[str] = None,
-                 session_dir: Optional[str] = None):
+                 session_dir: Optional[str] = None, bind_role=None):
+        self._bind_role = bind_role
         self._agent_bin = (agent_bin or os.environ.get("FLAGSCALE_AGENT_BIN")
                            or "flagscale-agent")
         self._ledger = ledger or TaskLedger(tasks_dir or get_tasks_dir())
@@ -905,6 +907,11 @@ class SpawnWorkerTool(Tool):
 
         # ── 4. build + validate the contract (content-addressed id) ────
         cons = dict(constraints or {})
+        if self._bind_role is not None:
+            try:
+                cons = self._bind_role(cons)
+            except ValueError as exc:
+                return f"ERROR: contract validation failed: {exc}"
         try:
             dm = float(deadline_minutes)
         except (TypeError, ValueError):

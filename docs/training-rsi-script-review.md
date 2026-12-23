@@ -1,63 +1,75 @@
-# TrainingRSI 脚本审查
+# TrainingRSI 脚本与职责
 
-本次覆盖 [scripts 目录](../flagscale_agent/skills/training-rsi/scripts) 全部 33 个 Python 文件。实机任务和操作说明分别见 [H100 四机任务](../tasks/training-rsi/qwen36-h100/README.md)、[昇腾双机任务](../tasks/training-rsi/qwen36-ascend/README.md)和[通用工具说明](../flagscale_agent/skills/training-rsi/references/tools.md)。
+执行主体是 FlagScale-Agent。用户提供一份 Markdown 任务书，主会话直接阅读，用原生计划、Shell、文件和 Worker 工具推进实验。三类 Worker 通过本轮结构化状态共享证据。每个工具可独立调用。现有任务书包括 [HLE 纯文本吞吐](../tasks/training-rsi/qwen36-hle-throughput/README.md)、[多源长序列](../tasks/training-rsi/qwen36-h100/README.md)和[昇腾双机](../tasks/training-rsi/qwen36-ascend/README.md)。
 
-## 决策和执行边界
+| 位置 | 职责 |
+|---|---|
+| [SKILL.md](../flagscale_agent/skills/training-rsi/SKILL.md) | 标准计划、原生派发、共享记录和中断恢复。主 Agent 按现场情况回访或调整阶段。 |
+| [system_prompts](../flagscale_agent/skills/training-rsi/system_prompts) | 公共原则和主 Agent、归因、方案设计、实验四个角色的方法论。 |
+| [references/tools.md](../flagscale_agent/skills/training-rsi/references/tools.md) | 独立命令与函数示例、输入单位及适用边界。 |
+| [scripts](../flagscale_agent/skills/training-rsi/scripts) | 可单文件复制的工具。各自接收局部数据，无跨文件依赖、候选白名单、任务解析或实验调度。 |
 
-- **主会话负责决策。** 原生 FlagScale-Agent 读取公共与主 Agent 提示词，提出布局，选定数值参考和基线，派发分析，安排试验、选择对照，决定晋升或收尾。没有合格证据时工具返回缺项，后续取舍由主会话完成。
-- **原生合同负责派发。** [系统提示词构建](../flagscale_agent/react/prompt_builder.py)按显式角色追加内置方法论。[派发](../flagscale_agent/react/multi_agent/spawn.py)和[恢复](../flagscale_agent/react/multi_agent/resume.py)沿用原生机制。普通子任务不继承父角色。Worker 通过文件指针和 report_result 交付，主会话独立验收。原生会话仍有通用 shell 和文件工具，合同与专用目录无法替代操作系统级隔离。
-- **脚本负责验证与执行。** 已移除 search.py、controller.py、agent.py 和 worker.py。每项操作按请求编号写入账本。单次测量或一组明确指定的对照完成后就返回。重复请求复用结果，运行状态未知时保留未决单。交付前校验数值、工作量、稳定对照与复跑依据。
-- **确定性策略仅供测试。** [offline.py](../tests/training_rsi/offline.py)和[回放说明](../tests/training_rsi/README.md)位于测试目录。安装包内的 replay 适配器只返回显式指定案例的合成回执。
-- **版本切换。** 任务书格式升级至版本 2。版本 1 的账本和复跑包使用原版本处理，切换前确认所有旧作业结束。新建实验通过原生主会话执行，工具命令从 init 开始。缺失环境信息时不得猜测或换编号重提。
+## 共享搜索状态
 
-## 环境和工具的对应关系
+原设计第 2.6 节规定了三类记录的分工。主 Agent 每轮读取同一修订的快照，组织以下工作。记录接口见[共享状态工具说明](../flagscale_agent/skills/training-rsi/references/state.md)，采集、回放与误差计算见[轨迹分析说明](../flagscale_agent/skills/training-rsi/references/profile.md)和[依赖图说明](../flagscale_agent/skills/training-rsi/references/dependencies.md)。
 
-型号与算力在任务书中声明。预检时执行适配器调用硬件探针和框架输入校验。训练时框架适配器生成命令与观测文件，执行适配器负责提交和恢复。工具先检查三者的兼容性，缺少相应接口时在联网前拒绝任务。
-
-| 设备接口 | 执行方式 | 框架接口 | 当前支持的作业 |
-|---|---|---|---|
-| `cuda` | `ssh_docker` | `megatron` | 远程容器内的 torchrun 作业，具体设备型号和节点数由任务书指定 |
-| `ascend` | `paired_launcher` | `flagscale` | 主节点与对端按训练 YAML 协作 |
-| `simulated` | `replay` | `flagscale` | 仅限合成回执和离线流程测试 |
-
-## 逐文件记录
-
-| 脚本 | 处理 | 观察和边界 |
+| 写入人 | 负责的数据 | 如何追溯 |
 |---|---|---|
-| [run.py](../flagscale_agent/skills/training-rsi/scripts/run.py) | 保留 | 把命令行参数转交给 cli.main，独立于当前工作目录。 |
-| [supervise.py](../flagscale_agent/skills/training-rsi/scripts/supervise.py) | 保留 | 独立收集使用本地监管进程的作业，依赖本次工作目录中的 job.json。远端作业通过节点回执恢复。 |
-| [training_rsi/__init__.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/__init__.py) | 保留 | 仅声明包用途，导入时不启动实验。 |
-| [training_rsi/cli.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/cli.py) | 保留 | 主会话通过命令操作单项工具。Worker 进程只可查询状态和快照。复跑交付包仍要求来源可信。 |
-| [training_rsi/design.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/design.py) | 已改 | 快照只预览部分事件，校验引用时查完整证据，跨设备保留设备号。依赖图回放与显存估计受观测覆盖度限制。组合枚举与候选优先级已移到测试代码。 |
-| [training_rsi/environment.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/environment.py) | 新增 | 分别选择硬件、执行和框架实现，校验启动协议，计算独立于工作量的环境摘要。只允许随包发布的适配器。 |
-| [training_rsi/hints.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/hints.py) | 已改 | 外部知识模块只接收必要的资源特征、模型与查询范围。移除机器地址、容器名和存储目录，未接入时返回 disabled。 |
-| [training_rsi/isolation.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/isolation.py) | 保留 | 约束证据与请求文件路径，拒绝链接越界。独立会话目录由任务书内的原生启动命令设置。 |
-| [training_rsi/layouts.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/layouts.py) | 已改 | 取消实机并行布局枚举。保留并行组整除校验、公共配置渲染和摘要。将执行选项与开关依赖交给框架适配器。只有合成回放读取指定的候选集合。 |
-| [training_rsi/microbench.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/microbench.py) | 已改 | 同一对使用同一份样本的两份副本，交替测量并记录新增峰值。设备张量可能需要自定义复制方法，局部收益仍需整步复测。 |
-| [training_rsi/operations.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/operations.py) | 新增 | 一次只执行一项显式请求。配对工具按给定对象和实验窗口交替测量，返回波动与稳定性。冻结、晋升和结束分别核验证据，拒绝自动补跑。 |
-| [training_rsi/patches.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/patches.py) | 保留 | 冻结授权模块、生成差异并核对语法和摘要。生成的 Python 仍能执行任意逻辑，需要隔离训练环境。 |
-| [training_rsi/records.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/records.py) | 新增 | 读取状态快照、校验证据引用和授权改动，存储方案。记录假设与预测，不决定候选优先级。 |
-| [training_rsi/report.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/report.py) | 已改 | 平台标签及 MFU 分母随任务变化。保留对照记录、数值依据与复跑包，交付时检查是否含任务书中的内部资源信息。 |
-| [training_rsi/runner.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/runner.py) | 已改 | 按实际设备数计费。下单前核对预算、未决作业和历史回执。预算依赖耗时估计，无法保证精确停在卡时上限。 |
-| [training_rsi/state.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/state.py) | 保留 | SQLite 记录不可重复改写的事件，写入工具使用文件锁，文件原子发布。该锁只保护同一实验目录。 |
-| [training_rsi/task.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/task.py) | 已改 | 从任务解析设备规模、训练入口、测量窗口与验收条件。仅冻结显式指定的同目录 Markdown，拒绝路径穿越及软硬链接。实机任务禁止预设布局。 |
-| [training_rsi/verify.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/verify.py) | 已改 | 按本次任务的步数和峰值算力核验窗口、吞吐与 MFU。保留逐步工作量、精度、逐卡容量和配对噪声检查。 |
-| [training_rsi/adapters/__init__.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/__init__.py) | 保留 | 导入包时不加载硬件栈，离线测试可以独立运行。 |
-| [training_rsi/adapters/ascend.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/ascend.py) | 新增 | 声明 NPU 接口，解析性能采样，按设备和训练步聚合热点，检查步号覆盖。双机协议依赖外部核对型号和资源。 |
-| [training_rsi/adapters/cuda.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/cuda.py) | 新增 | 按任务要求核对型号、显存、空闲状态、驱动、互联与允许的设备挂载。校验设备相关环境变量。 |
-| [training_rsi/adapters/cuda_observe.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/cuda_observe.py) | 新增 | 在训练进程内观测 CUDA 设备 UUID、内存、同步时间及 Kernel 热点。采样数据仅用于诊断。 |
-| [training_rsi/adapters/flagscale.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/flagscale.py) | 新增 | 解析训练模板并应用配置变更，准备观测文件，重建样本顺序，核对各 rank 的实际生效参数和数值结果。 |
-| [training_rsi/adapters/megatron.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/megatron.py) | 新增 | 按受支持的 BF16 文本训练入口生成命令和采集目标，校验框架开关与依赖，合并各节点的训练回执。 |
-| [training_rsi/adapters/megatron_inputs.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/megatron_inputs.py) | 新增 | 只读检查训练入口、混合清单、分词器和模型。大语料文件核对大小与修改时间，未做全量内容哈希。 |
-| [training_rsi/adapters/megatron_observe.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/megatron_observe.py) | 新增 | 校验训练入口、补丁和实际生效参数，记录初态、样本掩码和采样归属。设备计时交给部署的观测器。 |
-| [training_rsi/adapters/paired_launcher.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/paired_launcher.py) | 新增 | 用双机启动器检查主机和对端，分发框架文件，采集回执和性能数据。按实际设备数计算卡时。 |
-| [training_rsi/adapters/remote_node.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/remote_node.py) | 新增 | 在容器内核对工作目录、部署摘要和请求凭据，按任务规模启动 torchrun，记录子进程退出和节点回执。 |
-| [training_rsi/adapters/resource_pool.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/resource_pool.py) | 新增 | 检查存储授权、容器和路由，调用设备探针，冻结整机组并按 UUID 互斥。本机锁无法替代集群调度器。 |
-| [training_rsi/adapters/simulated.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/simulated.py) | 新增 | 仅允许合成设备搭配离线回放。 |
-| [training_rsi/adapters/ssh_docker.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/ssh_docker.py) | 新增 | 经 SSH 和 Docker 提交、恢复与收集回执。输入检查与训练命令由框架适配器提供。无法确认终态时保留未决单。 |
-| [training_rsi/adapters/observe.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/observe.py) | 已改 | 记录真实加载的模块摘要，对带补丁的采样也验证各 rank。超出可观测数据管线时需由训练校验器提供样本标识。 |
-| [training_rsi/adapters/replay.py](../flagscale_agent/skills/training-rsi/scripts/training_rsi/adapters/replay.py) | 已改 | 只匹配显式合成数据，优先更具体的条件。同等具体的多个匹配项直接报错，避免案例顺序影响结果。 |
+| 归因 Worker | 优化点、假设、反例 | 回溯到原起点、运行、采集范围和具体事件 |
+| 方案设计 Worker | 候选、父版本、组合、排序理由、预测、校正 | 从任一优化点反查试过的组合，按版本区分事前预测和事后修订 |
+| 实验 Worker | 独立运行、命令、实际条件、回执、指标与失败原因 | 精确引用派发时的方案和预测，关联对照与重试 |
+| 主 Agent | 初始布局、数值参考、冻结基线、当前最佳与决策 | 保存决策时的快照修订、取舍依据和 Worker 返回的版本 |
 
-## 验证范围
+记录工具仅校验存储格式、版本和引用。上述分工、字段与队列次序由 Agent 维护。主机本地 SQLite 的独占创建、原子批写、冲突检测和写入去重只覆盖记录操作。训练是否提交或结束仍以原作业回执为准。Worker 缺少共享写权限时交回记录文件由主 Agent 代写。数据库权限依赖操作系统和原生合同。
 
-[原生派发测试](../tests/training_rsi/test_dispatch.py)使用实际子进程、WorkerAgent 和本地模拟模型提供方，覆盖角色加载、合同验收及失败恢复。[自主决策测试](../tests/training_rsi/test_autonomy.py)检查显式选择较慢的合格基线、已拒绝请求、预算耗尽、配对恢复以及交付前证据校验。[模拟远程训练](../tests/training_rsi/test_remote_flow.py)使用不同任务声明验证 H100 和 H200 的基线、试跑、MFU 及复跑。[资源探测测试](../tests/training_rsi/test_resource_pool.py)验证型号、容量、锁与拓扑。[断线恢复测试](../tests/training_rsi/test_ssh_docker.py)验证设备绑定与防重提。真实模型决策、集群网络、硬件计时和实际训练收敛性均未在本次审查中验证。
+## 每个工具能做什么
+
+| 文件 | 实际输入和输出 |
+|---|---|
+| [measurement/batch_identity.py](../flagscale_agent/skills/training-rsi/scripts/measurement/batch_identity.py) | 计算 CPU 样本与掩码摘要，在连续微批分发条件下合并 DP 分片。 |
+| [measurement/compare_updates.py](../flagscale_agent/skills/training-rsi/scripts/measurement/compare_updates.py) | 核对更新序号、跳步、调用者指定的身份字段和数值容差。 |
+| [measurement/megatron_steps.py](../flagscale_agent/skills/training-rsi/scripts/measurement/megatron_steps.py) | 从逐步日志提取已有的测量字段。 |
+| [measurement/microbench.py](../flagscale_agent/skills/training-rsi/scripts/measurement/microbench.py) | 在相同输入下交替测量两个可调用对象，返回原始耗时、工作区与中位数。 |
+| [measurement/paired_stats.py](../flagscale_agent/skills/training-rsi/scripts/measurement/paired_stats.py) | 保留实际测量顺序，计算逐对步时差、两组极差和等工作量吞吐增幅。 |
+| [measurement/performance.py](../flagscale_agent/skills/training-rsi/scripts/measurement/performance.py) | 统计指定窗口的平均步时、波动、有效吞吐和 MFU。 |
+| [prediction/critical_path.py](../flagscale_agent/skills/training-rsi/scripts/prediction/critical_path.py) | 回放事件图与候选图，计算最长路径、预计节省量和父图回放误差。 |
+| [prediction/live_memory.py](../flagscale_agent/skills/training-rsi/scripts/prediction/live_memory.py) | 计算每卡同时存活量，比较两份生命周期记录的峰值变化和剩余容量。 |
+| [prediction/residuals.py](../flagscale_agent/skills/training-rsi/scripts/prediction/residuals.py) | 对齐同名指标和逐卡实测值，计算带符号残差与绝对误差，列出缺失项。 |
+| [profile/cuda_observe.py](../flagscale_agent/skills/training-rsi/scripts/profile/cuda_observe.py) | 采集调用方指定的 PyTorch CUDA 调用，导出 Chrome Trace，读取设备与显存信息。 |
+| [profile/trace_markers.py](../flagscale_agent/skills/training-rsi/scripts/profile/trace_markers.py) | 采集 PyTorch 时间线和执行记录，按需携带实际观测的标记。 |
+| [profile/launch_dependencies.py](../flagscale_agent/skills/training-rsi/scripts/profile/launch_dependencies.py) | 用唯一发射相关号连接主机和设备，区分提交开始与完成。 |
+| [profile/stream_dependencies.py](../flagscale_agent/skills/training-rsi/scripts/profile/stream_dependencies.py) | 匹配事件记录和流等待，定位信号生产者与消费者。 |
+| [profile/collective_dependencies.py](../flagscale_agent/skills/training-rsi/scripts/profile/collective_dependencies.py) | 按通信组、序号、成员和实际数据贡献匹配跨卡集合通信。 |
+| [profile/pipeline_dependencies.py](../flagscale_agent/skills/training-rsi/scripts/profile/pipeline_dependencies.py) | 按方向、微批、端点和消息标识匹配发送与接收。 |
+| [profile/tensor_dependencies.py](../flagscale_agent/skills/training-rsi/scripts/profile/tensor_dependencies.py) | 通过执行记录或显式张量版本提取读写与覆盖依赖。 |
+| [profile/dependency_graph.py](../flagscale_agent/skills/training-rsi/scripts/profile/dependency_graph.py) | 合并带证据的关系，检查来源、缺失项、矛盾和环，按终点生成回放图。 |
+| [profile/parallel_graph.py](../flagscale_agent/skills/training-rsi/scripts/profile/parallel_graph.py) | 分进程生成紧凑图、事件索引和双向依赖索引，保留原始证据及覆盖缺口。 |
+| [prediction/parallel_replay.cpp](../flagscale_agent/skills/training-rsi/scripts/prediction/parallel_replay.cpp) | 并发读取分片，在整图以整数纳秒计算关键路径、工作余量和指定的反事实。 |
+| [profile/profile_query.py](../flagscale_agent/skills/training-rsi/scripts/profile/profile_query.py) | 按 Agent 提供的条件查询事件、分组、依赖邻居和缺口，支持路径和回放时间过滤。参见[调用说明](../flagscale_agent/skills/training-rsi/references/parallel-profile.md)。 |
+| [profile/trace_events.py](../flagscale_agent/skills/training-rsi/scripts/profile/trace_events.py) | 读取 Chrome 完整事件或昇腾 kernel_details.csv，保留时间戳，按显式声明提取同流依赖。 |
+| [profile/trace_summary.py](../flagscale_agent/skills/training-rsi/scripts/profile/trace_summary.py) | 分别统计各采集、rank、设备、步的累计时间、区间并集、空隙与热点。 |
+| [resources/device_lease.py](../flagscale_agent/skills/training-rsi/scripts/resources/device_lease.py) | 原子申请、查询、释放调用者给定的设备组，兼容同一用户原有的设备锁库。 |
+| [resources/probe_devices.py](../flagscale_agent/skills/training-rsi/scripts/resources/probe_devices.py) | 按选项查询单机设备、端口、容器信息，保留查询失败的原因。选机由 Agent 完成。 |
+| [state/links.py](../flagscale_agent/skills/training-rsi/scripts/state/links.py) | 查上游依据、下游引用和直接共用的证据，返回引用的确切版本。 |
+| [state/records.py](../flagscale_agent/skills/training-rsi/scripts/state/records.py) | 独占创建本轮数据库，按任务和记录版本原子追加，读取历史或指定修订的快照。 |
+
+## 旧文件如何处理
+
+下表覆盖原脚本目录的 33 个文件。适配器文件省略原先的目录前缀。
+
+| 原文件 | 现有做法 |
+|---|---|
+| `run.py`、`cli.py`、两层 `__init__.py` | 取消第二个程序入口和专用包。直接运行 `flagscale-agent`。 |
+| `task.py`、`environment.py`、`isolation.py` | 取消强制任务格式和环境注册表。任务书写明授权和部署条件，独立启动命令隔离默认会话、任务目录和记忆。实际访问控制取决于系统权限。 |
+| `operations.py`、`runner.py`、`supervise.py` | 取消实验动作协议与专用调度。Agent 用环境原生命令提交并跟踪作业。 |
+| `records.py`、`state.py`、`report.py` | 保留通用版本存储、快照、关联查询与历史导出，去掉绑定实验动作的状态机和自动晋升约束。 |
+| `layouts.py`、`hints.py`、`patches.py` | 取消布局枚举、修改白名单和补丁注册要求。在用户授权内自由设计并验证改动。 |
+| `design.py`、`verify.py`、`microbench.py` | 提取图计算、内存、数值、性能与局部计时。可行性、优先级、基线与停止决定交给 Agent。 |
+| `resource_pool.py`、`remote_node.py`、`ssh_docker.py`、`paired_launcher.py` | 保留独立探查与互斥。SSH、容器、调度器及双机启动器由 Agent 按任务环境直接调用。 |
+| `megatron.py`、`megatron_inputs.py`、`megatron_observe.py`、`observe.py`、`flagscale.py` | 保留日志解析和样本摘要。按实际训练入口核实输入、参数、初态与观测点，取消通用命令渲染器和强制插桩。 |
+| `cuda.py`、`cuda_observe.py`、`ascend.py` | 取消绑在执行流程中的硬件适配器，独立提供 CUDA 采样与昇腾导出解析，其他设备可使用原生工具。 |
+| `replay.py`、`simulated.py` | 删除安装包里的合成实验后端。离线验证用[独立测试](../tests/training_rsi/README.md)和本地样例。 |
+
+## 迁移与边界
+
+旧版的命令、实验账本和复跑包依赖原版本。旧作业须先按原版本核实与收尾，不能把原目录当作新实验或绕过原设备锁。新会话恢复时由 Agent 对照本轮状态快照、原作业标识和各节点回执。脚本不再自动防止重复提交、证明训练语义、判定稳定收益或强制目录隔离。应核对实际部署权限和本轮证据，状态不明时避免重提。

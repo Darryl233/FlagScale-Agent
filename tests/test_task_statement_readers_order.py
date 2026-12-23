@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Order of the two start-up user turns: STATEMENT first, READINGS second.
+"""Startup order with readers enabled: statement, readings, then the reminder.
 
 Why this file exists (measured 2026-11-09). In batch 2026-11-08__23-04-35 all
 86 sessions with the readers feature enabled had
@@ -121,11 +121,8 @@ def test_statement_is_appended_before_the_readings(monkeypatch):
     agent._run_single_shot(STATEMENT)
 
     user_appends = [m for m in agent.history.appends if m.get("role") == "user"]
-    assert len(user_appends) == 2, (
-        f"expected statement + readings as two separate user turns, got "
-        f"{len(user_appends)}"
-    )
-    first, second = user_appends
+    first, second, reminder = user_appends
+    assert reminder["content"].startswith("Before you build or decide anything")
 
     assert first["content"] == STATEMENT, (
         "the FIRST user turn must be the task statement verbatim; got: "
@@ -163,7 +160,8 @@ def test_readings_and_statement_are_both_pinned(monkeypatch):
     agent._run_single_shot(STATEMENT)
 
     user_appends = [m for m in agent.history.appends if m.get("role") == "user"]
-    first, second = user_appends
+    first, second, reminder = user_appends
+    assert reminder.get("_pin") is True
     assert first.get("_pin") is True, (
         "the task statement is a genuine user turn and must never be evicted"
     )

@@ -726,7 +726,8 @@ class DispatchManyTool(Tool):
     def __init__(self, ledger: Optional[TaskLedger] = None,
                  tasks_dir: Optional[str] = None,
                  spawn: Optional[SpawnWorkerTool] = None,
-                 session_dir: Optional[str] = None):
+                 session_dir: Optional[str] = None, bind_role=None):
+        self._bind_role = bind_role
         self._ledger = ledger or TaskLedger(tasks_dir or get_tasks_dir())
         self._spawn = spawn
         # Thread the parent's session dir into the fan-out so every worker
@@ -756,6 +757,20 @@ class DispatchManyTool(Tool):
         specs = specs or []
         if not isinstance(specs, list) or not specs:
             return "ERROR: dispatch_many requires a non-empty specs list."
+
+        # Freeze the parent session's role selection before the async thread
+        # starts. Reject the whole batch before launching any partial work.
+        if self._bind_role is not None:
+            bound = []
+            for i, spec in enumerate(specs):
+                if not isinstance(spec, dict) or not isinstance(spec.get("constraints", {}), dict):
+                    return f"ERROR: spec[{i}] requires a contract with constraints"
+                try:
+                    constraints = self._bind_role(spec.get("constraints", {}))
+                except ValueError as exc:
+                    return f"ERROR: spec[{i}] contract validation failed: {exc}"
+                bound.append({**spec, "constraints": constraints})
+            specs = bound
 
         if wait:
             records = _dispatch_many_blocking(

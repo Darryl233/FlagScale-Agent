@@ -467,6 +467,25 @@ Automates training workflow for XYZ framework.
 
 Load with `load_skill('my-skill')` in conversation.
 
+### Role prompts for bundled skills
+
+Bundled skills can declare roles in the YAML front matter of `SKILL.md`.
+
+```yaml
+metadata:
+  flagscale:
+    main_role: lead
+    worker_roles: [author, editor]
+```
+
+Provide nonempty `common.md`, `lead.md`, `author.md` and `editor.md` files under the skill's `system_prompts/` directory. Start a message with `$skill-name` followed by whitespace and the task to load the common and lead prompts before the first model request. Calling `load_skill` during a turn activates them for the next request. The manual stays in ordinary context. User directory overrides cannot supply system prompts.
+
+The agent pins one copy of each active manual in ordinary context across eviction, context resets and session restores. Switching to a different lead role releases the previous skill's manual for eviction. Reference files and other results from the same tool batch remain evictable.
+
+Set `constraints.role` to `author` or `editor` in each `spawn_worker` or `dispatch_many` contract. The runtime records the fully qualified `skill_role` in the contract. Each worker receives the common prompt and its own role prompt. Missing or conflicting roles return an error before dispatch. Native reviewer roles and fully qualified contracts remain supported.
+
+See [TrainingRSI](flagscale_agent/skills/training-rsi/README.md) for an example of a bundled skill that coordinates training performance experiments.
+
 ### Configuration File Options
 
 Full config options in `~/.flagscale/agent.yaml`:
