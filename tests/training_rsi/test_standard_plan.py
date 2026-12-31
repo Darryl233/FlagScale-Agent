@@ -1,6 +1,5 @@
-"""Check the Skill's example arguments against the ordinary FlagScale-Agent tools."""
+"""The training guide is independent of generic plan gates. Preserve legacy behavior elsewhere."""
 
-import re
 from pathlib import Path
 
 import pytest
@@ -22,25 +21,17 @@ SKILLS = Path(__file__).resolve().parents[2] / "flagscale_agent/skills"
 
 @pytest.fixture
 def template():
-    # Only the test reads the example programmatically. At runtime the main
-    # agent supplies these arguments after reading the loaded Skill.
+    # Preserve a v3 example to exercise generic plans outside the training runtime.
+    return yaml.safe_load(Path(__file__).with_name("legacy_plan.yaml").read_text())
+
+
+def test_training_guide_uses_issue_board():
     manual = LoadSkillTool(SkillManager([str(SKILLS)])).execute(name="training-rsi")
     assert manual.startswith("SUCCESS:")
-    [block] = re.findall(r"^```yaml\n(.*?)^```$", manual, re.M | re.S)
-    data = yaml.safe_load(block)
-    assert set(data) == {"title", "steps", "forbidden"}
-    assert len(data["steps"]) == 7
-    assert all(s["title"] and s["acceptance"] for s in data["steps"])
-    assert all(item.keys() == {"action", "why", "instead"} for item in data["forbidden"])
-    return data
-
-
-def test_standard_plan_preserves_search_and_independent_validation(template):
-    phases = ["资源", "初始布局", "基线", "优化点", "波动", "独立复跑", "复现材料"]
-    for step, evidence in zip(template["steps"], phases):
-        assert evidence in " ".join(step["acceptance"])
-    search = " ".join(template["steps"][3]["acceptance"])
-    assert all(word in search for word in ("组合", "试跑", "反馈", "停止理由"))
+    for term in ("资源", "初始布局", "基线", "优化点", "波动", "独立复跑", "复现材料",
+                 "组合", "试跑", "反馈", "停止理由", "research", "investigation"):
+        assert term in manual
+    assert "plan_create" not in manual and "plan_update" not in manual
 
 
 @pytest.mark.parametrize("single_shot", [False, True])

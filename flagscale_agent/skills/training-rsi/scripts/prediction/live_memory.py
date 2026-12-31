@@ -1,4 +1,4 @@
-"""Compute observed peak live bytes by rank from half-open allocation intervals."""
+"""Compute peak live bytes by rank from explicit sizes or dense local tensor shapes."""
 
 import argparse
 import json
@@ -7,11 +7,22 @@ import sys
 from collections import defaultdict
 
 
-def peaks(allocations):
+def storage_bytes(allocation):
+    if "bytes" in allocation:
+        return allocation["bytes"]
+    shape, itemsize = allocation["shape"], allocation["itemsize"]
+    if not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape):
+        raise ValueError("expected a local tensor shape with nonnegative integer dimensions")
+    if type(itemsize) is not int or itemsize <= 0:
+        raise ValueError("expected positive integer bytes per element")
+    return math.prod(shape) * itemsize
+
+
+def peaks(allocations, breakdown=None):
     edges = defaultdict(list)
     sizes = {}
     for a in allocations:
-        rank, storage, size = a["rank"], a["storage_id"], a["bytes"]
+        rank, storage, size = a["rank"], a["storage_id"], storage_bytes(a)
         if type(rank) is not int or rank < 0 or not isinstance(storage, str) or not storage:
             raise ValueError("invalid rank or storage ID")
         start, end = a["start"], a["end"]
@@ -29,21 +40,35 @@ def peaks(allocations):
     for rank, events in edges.items():
         refs = defaultdict(int)
         high = live = 0
-        for _, delta, storage in sorted(events):
+        first_peak = None
+        for at, delta, storage in sorted(events):
             before = refs[storage]
             refs[storage] += delta
             live += sizes[rank, storage] * (bool(refs[storage]) - bool(before))
-            high = max(high, live)
+            if first_peak is None or live > high:
+                high, first_peak = live, at
         result[rank] = high
+        if breakdown is not None:
+            counts = defaultdict(int)
+            for at, delta, storage in events:
+                if at <= first_peak:
+                    counts[storage] += delta
+            breakdown[rank] = {
+                "at": first_peak,
+                "bytes_by_storage": {k: sizes[rank, k] for k, count in counts.items() if count},
+            }
     return result
 
 
-def compare(allocations, candidate=None, capacity=None):
-    parent = peaks(allocations)
+def compare(allocations, candidate=None, capacity=None, breakdown=False):
+    details = {} if breakdown else None
+    parent = peaks(allocations, details)
     result = {"peak_bytes": parent}
     high = parent
     if candidate is not None:
-        high = peaks(candidate)
+        if breakdown:
+            result["parent_breakdown"], details = details, {}
+        high = peaks(candidate, details)
         if high.keys() != parent.keys():
             raise ValueError("different rank coverage, supply full lifetimes for both variants")
         result.update(
@@ -51,6 +76,8 @@ def compare(allocations, candidate=None, capacity=None):
             peak_bytes=high,
             delta_bytes={rank: high[rank] - parent[rank] for rank in parent},
         )
+    if breakdown:
+        result["breakdown"] = details
     if capacity is not None:
         if not isinstance(capacity, dict) or set(capacity) != set(map(str, high)):
             raise ValueError("expected byte capacity keyed by every observed rank")
@@ -62,6 +89,7 @@ def compare(allocations, candidate=None, capacity=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--breakdown", action="store_true", help="Show live storage at the first peak")
     parser.add_argument(
         "--candidate", type=argparse.FileType("r"), help="Complete alternate set of lifetimes"
     )
@@ -74,7 +102,7 @@ if __name__ == "__main__":
         capacity = json.load(args.capacity) if args.capacity else None
         if (args.candidate and alternate is None) or (args.capacity and capacity is None):
             raise ValueError("expected lifetimes or capacity, got null")
-        result = compare(json.load(sys.stdin), alternate, capacity)
+        result = compare(json.load(sys.stdin), alternate, capacity, args.breakdown)
         print(json.dumps(result))
     except (KeyError, ValueError, TypeError, OverflowError) as exc:
         parser.error(str(exc))

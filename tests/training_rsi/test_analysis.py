@@ -55,6 +55,23 @@ def test_storage_alias_and_half_open_edges(tool):
     tool("live_memory", stdin=json.dumps(trace), code=2)
 
 
+def test_local_shapes_and_peak_composition(module):
+    live = module("live_memory")
+    weights = dict(rank=0, start=0, end=5, storage_id="weights", shape=[4, 8, 16], itemsize=2)
+    parent = [
+        weights, dict(weights, start=1), dict(rank=0, start=2, end=3, storage_id="x", bytes=256),
+        dict(rank=0, start=3, end=4, storage_id="y", bytes=256),
+    ]
+    result = live.compare(parent, [dict(weights, shape=[8, 8, 16])], breakdown=True)
+    assert result["parent_breakdown"][0] == {"at": 2, "bytes_by_storage": {"weights": 1024, "x": 256}}
+    assert result["breakdown"][0] == {"at": 0, "bytes_by_storage": {"weights": 2048}}
+    assert result["delta_bytes"][0] == 768
+    assert live.storage_bytes(dict(weights, bytes=1234)) == 1234
+    for changes in ({"shape": [-1]}, {"shape": [True]}, {"shape": 4}, {"itemsize": 0}):
+        with pytest.raises(ValueError):
+            live.peaks([dict(weights, **changes)])
+
+
 def test_cuda_ids_and_all_event_names_returned(module):
     device = module("cuda_observe")
     assert (

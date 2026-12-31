@@ -1,0 +1,136 @@
+{
+  "common": {
+    "attention_dropout": 0.1,
+    "attention_output_gate": true,
+    "bf16": true,
+    "context_parallel_size": 1,
+    "cross_entropy_loss_fusion": true,
+    "data_parallel_size": 4,
+    "experimental_attention_variant": "gated_delta_net",
+    "expert_model_parallel_size": 4,
+    "expert_tensor_parallel_size": 4,
+    "ffn_hidden_size": 5440,
+    "fp8": null,
+    "global_batch_size": 32,
+    "grad_reduce_in_bf16": false,
+    "group_query_attention": true,
+    "hidden_dropout": 0.1,
+    "hidden_size": 2048,
+    "kv_channels": 256,
+    "kv_lora_rank": 32,
+    "linear_attention_freq": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_value_head_dim": 128,
+    "micro_batch_size": 1,
+    "moe_expert_capacity_factor": null,
+    "moe_ffn_hidden_size": 512,
+    "moe_grouped_gemm": false,
+    "moe_layer_freq": 1,
+    "moe_pad_expert_input_to_capacity": false,
+    "moe_permute_fusion": false,
+    "moe_router_dtype": "fp32",
+    "moe_router_fusion": false,
+    "moe_router_padding_for_quantization": false,
+    "moe_router_topk": 8,
+    "moe_shared_expert_intermediate_size": 512,
+    "moe_token_dispatcher_type": "alltoall",
+    "mtp_num_layers": null,
+    "multi_latent_attention": false,
+    "num_attention_heads": 16,
+    "num_experts": 256,
+    "num_layers": 40,
+    "num_query_groups": 2,
+    "overlap_grad_reduce": false,
+    "overlap_param_gather": false,
+    "padded_vocab_size": 248320,
+    "pipeline_model_parallel_size": 1,
+    "q_lora_rank": null,
+    "qk_head_dim": 128,
+    "qk_layernorm": true,
+    "qk_layernorm_hidden_dim": false,
+    "qk_pos_emb_head_dim": 64,
+    "recompute_granularity": null,
+    "recompute_method": null,
+    "recompute_modules": null,
+    "recompute_num_layers": null,
+    "seq_length": 8192,
+    "sequence_parallel": true,
+    "swiglu": true,
+    "tensor_model_parallel_size": 4,
+    "untie_embeddings_and_output_weights": true,
+    "use_distributed_optimizer": true,
+    "v_head_dim": 128,
+    "virtual_pipeline_model_parallel_size": null,
+    "world_size": 16
+  },
+  "runs": {
+    "base6_f": {
+      "args": {
+        "cross_entropy_loss_fusion": false,
+        "data_parallel_size": 16,
+        "expert_model_parallel_size": 16,
+        "expert_tensor_parallel_size": 1,
+        "recompute_granularity": "full",
+        "recompute_method": "uniform",
+        "recompute_num_layers": 40,
+        "sequence_parallel": false,
+        "tensor_model_parallel_size": 1
+      }
+    },
+    "base6_i": {
+      "args": {
+        "cross_entropy_loss_fusion": false,
+        "data_parallel_size": 8,
+        "expert_model_parallel_size": 8,
+        "expert_tensor_parallel_size": 2,
+        "recompute_granularity": "full",
+        "recompute_method": "uniform",
+        "recompute_num_layers": 40,
+        "tensor_model_parallel_size": 2
+      }
+    },
+    "candC_6": {
+      "args": {
+        "moe_grouped_gemm": true,
+        "moe_permute_fusion": true,
+        "moe_router_fusion": true
+      }
+    },
+    "candF2_6": {
+      "args": {
+        "micro_batch_size": 2,
+        "moe_grouped_gemm": true,
+        "moe_permute_fusion": true,
+        "moe_router_fusion": true,
+        "recompute_granularity": "selective",
+        "recompute_modules": [
+          "moe_act"
+        ]
+      }
+    },
+    "candF_6": {
+      "args": {
+        "micro_batch_size": 2,
+        "moe_grouped_gemm": true,
+        "moe_permute_fusion": true,
+        "moe_router_fusion": true
+      }
+    },
+    "d1A_10": {
+      "args": {
+        "moe_grouped_gemm": true,
+        "moe_permute_fusion": true,
+        "moe_router_fusion": true
+      }
+    },
+    "d1B_10": {
+      "args": {
+        "moe_grouped_gemm": true,
+        "moe_permute_fusion": true,
+        "moe_router_fusion": true
+      }
+    }
+  }
+}

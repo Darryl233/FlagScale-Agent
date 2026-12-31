@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Dict
 
 from flagscale_agent.react.prompt import (
-    SYSTEM_PROMPT_STATIC,
+    system_prompt_template,
     DASHBOARD_TEMPLATE,
     resolve_src_tree,
 )
@@ -70,8 +70,9 @@ def load_skill_role(spec: str) -> str:
 class PromptBuilder:
     """Assembles the system prompt from static template + optional sections + dashboard."""
 
-    def __init__(self, skill_manager: "SkillManager"):
+    def __init__(self, skill_manager: "SkillManager", *, memory_enabled: bool = True):
         self._skill_manager = skill_manager
+        self._memory_enabled = memory_enabled
         self._pinned_role = os.environ.get(SKILL_ROLE_ENV)
         self._worker = bool(os.environ.get("FLAGSCALE_TASK_ID"))
         self.reset_skill_role()
@@ -92,6 +93,11 @@ class PromptBuilder:
         self._worker_roles = {}
         if spec and not self._worker:
             self.activate_skill(spec.split("/")[0])
+
+    @property
+    def training(self) -> bool:
+        return bool(self._skill_role and (self.active_role_skill == "training-rsi" or
+                    (self._pinned_role or "").startswith("training-rsi/")))
 
     def role_metadata(self) -> dict:
         return {"role_skill": self.active_role_skill} if self.active_role_skill else {}
@@ -145,6 +151,8 @@ class PromptBuilder:
             if constraints.get("skill_role", spec) != spec:
                 raise ValueError("Conflicting role and skill_role")
             return {**constraints, "skill_role": spec}
+        if self.training:
+            raise ValueError(f"Set constraints.role to one of: {', '.join(roles)}")
         if resolve_role(constraints) or constraints.get("skill_role") in roles.values():
             return constraints
         raise ValueError(f"Set constraints.role to one of: {', '.join(roles)}")
@@ -178,13 +186,22 @@ class PromptBuilder:
             self._turn_count += 1
 
         # ── Tool names ──
-        tools_str = (
-            ", ".join(tool_names)
-            if tool_names
-            else "read_file, write_file, edit_file, shell, web_fetch, load_skill, "
-            "memory_write, memory_read, memory_list, monitor, plan_create, "
-            "plan_update, plan_status"
-        )
+        if tool_names is None:
+            tool_names = ["read_file", "write_file", "edit_file", "shell", "web_fetch", "load_skill"]
+            if self._memory_enabled:
+                tool_names.extend(["memory_write", "memory_read", "memory_list"])
+            tool_names.extend(["monitor", "plan_create", "plan_update", "plan_status"])
+        tools_str = ", ".join(tool_names)
+
+        if self.training:
+            directory = _BUILTIN_SKILLS / "training-rsi"
+            history.set_system_prompt(
+                self._skill_role + f"\n\nActive skill directory on this host: {str(directory)!r}\n"
+                "Resolve the skill's relative file references here. Do not search parent "
+                "directories or unrelated workspaces to locate the skill.\n"
+                f"Tools in this session: {tools_str}"
+            )
+            return
 
         # ── Skills summary for header ──
         skills_summary = self._build_skills_summary()
@@ -193,7 +210,7 @@ class PromptBuilder:
         knowledge_summary = self._build_knowledge_summary()
 
         # ── Assemble static block ──
-        core = SYSTEM_PROMPT_STATIC.format(
+        core = system_prompt_template(memory_enabled=self._memory_enabled).format(
             cwd=os.getcwd(),
             src_tree=resolve_src_tree(),
             tools=tools_str,
@@ -201,6 +218,15 @@ class PromptBuilder:
             knowledge=knowledge_summary,
         )
         if self._skill_role:
+            # Workers receive a validated role spec without the main session's
+            # manual. Resolve assets from the same trusted bundle on either side.
+            name = self.active_role_skill or self._pinned_role.split("/", 1)[0]
+            directory = str(_BUILTIN_SKILLS / name)
+            core += (
+                f"\n\nActive skill directory on this host: {directory!r}\n"
+                "Resolve the skill's relative file references here. Do not search parent "
+                "directories or unrelated workspaces to locate the skill."
+            )
             core += "\n\n" + self._skill_role
 
         # ── Append dashboard at the very end ──
@@ -312,7 +338,7 @@ class PromptBuilder:
 
         # Memory domain summary — compact per-domain counts so the agent can see
         # which retrieval prefixes exist without dumping every key (13KB → <1KB).
-        memory_keys = self._build_memory_keys_summary()
+        memory_keys = self._build_memory_keys_summary() if self._memory_enabled else ""
         if memory_keys:
             parts.append(f"Memory domains: {memory_keys}")
 

@@ -13,6 +13,7 @@ import pytest
 from .conftest import REPO, SCRIPTS, SKILL
 
 TASKS = REPO / "tasks/training-rsi"
+HLE_TASKS = ("qwen36-hle-throughput", "qwen36-hle-quick", "qwen36-hle-2node")
 
 
 def test_no_experiment_package_or_task_interpreter():
@@ -67,9 +68,11 @@ def test_only_markdown_briefs():
     ]
 
 
-def test_hle_brief_is_a_standalone_agent_request():
-    task = TASKS / "qwen36-hle-throughput" / "README.md"
+@pytest.mark.parametrize("example", HLE_TASKS)
+def test_hle_brief_is_a_standalone_agent_request(example):
+    task = TASKS / example / "README.md"
     text = task.read_text()
+    assert text.startswith("$training-rsi\n") and f"`{example}`" in text
     assert "`training-rsi`" in text and "主 Agent" in text
     assert "提交真实训练" in text and "只读预检" in text
     assert "run_training_rsi_agent" not in text and "```bash" not in text
@@ -77,7 +80,50 @@ def test_hle_brief_is_a_standalone_agent_request():
     assert "[任务书](README.md)" in task.with_name("START.md").read_text()
 
 
-@pytest.mark.parametrize("example", ["qwen36-hle-throughput", "qwen36-h100", "qwen36-ascend"])
+@pytest.mark.parametrize(
+    "brief",
+    [f"{name}/README.md" for name in (*HLE_TASKS, "qwen36-h100")]
+    + ["qwen36-hle-2node/CONTAINER.md"],
+)
+def test_one_layout_can_start_a_baseline_and_rechecks_use_fixed_versions(brief):
+    text = (TASKS / brief).read_text()
+    assert "一个实测合格的布局即可作为基线" in text and "可改选基线" in text
+    assert not re.search(r"至少(?:比较)?[两二2]种[^。]*布局", text)
+    assert "AB、BA 两对交替复测" in text and "固定 A、B 的版本" in text
+
+
+def test_two_node_workload_and_measurement_windows():
+    from flagscale_agent.react.training import screening
+
+    directory = TASKS / "qwen36-hle-2node"
+    brief = (directory / "README.md").read_text()
+    guide = (directory / "START.md").read_text()
+    for text in (brief, guide):
+        assert set(re.findall(r"\b192\.0\.2\.\d+\b", text)) == {
+            "192.0.2.15",
+            "192.0.2.16",
+            "192.0.2.14",
+            "192.0.2.13",
+        }
+    assert "默认不抢占" in guide and "明确授予本轮抢占权" in brief
+    assert "每次 `jobs` 只含本组两个端点" in brief
+    assert "AB、BA 及最终复跑全程固定同一组" in brief
+    assert screening.request(brief.splitlines()) == dict(
+        window=[4, 6], atol=0.001, rtol=0.001, require_declared_initial=True
+    )
+    assert "qwen36-hle-quick" not in brief
+    assert "--nnodes=2" in brief and "--nproc-per-node=8" in brief and "WORLD_SIZE=16" in brief
+    assert re.findall(r"`global_batch_size=(\d+)`", brief) == ["32"]
+    assert re.findall(r"`seq_length=(\d+)`", brief) == ["8192"]
+    positions = 32 * 8192
+    for total, warmup in [(6, 3), (10, 5)]:
+        assert (
+            f"| {total} | 第 1–{warmup} 步 | 第 {warmup + 1}–{total} 步 "
+            f"| {positions * total:,} | {positions * (total - warmup):,} |"
+        ) in brief
+
+
+@pytest.mark.parametrize("example", [*HLE_TASKS, "qwen36-h100", "qwen36-ascend"])
 def test_cold_start_directly_invokes_agent_with_markdown_only(tmp_path, example):
     # Exercise only the bundled examples, never scripts from arbitrary user briefs.
     task = TASKS / example / "README.md"
@@ -96,7 +142,7 @@ print(json.dumps([os.getcwd(), sys.argv[1:], {k:v for k,v in os.environ.items() 
 """
     )
     executable.chmod(0o700)
-    guide = task.with_name("START.md") if example == "qwen36-hle-throughput" else task
+    guide = task.with_name("START.md") if example in HLE_TASKS else task
     [script] = re.findall(r"^```bash\n(.*?)^```", guide.read_text(), re.M | re.S)
     inherited = {
         k: "not-ours"
@@ -113,6 +159,11 @@ print(json.dumps([os.getcwd(), sys.argv[1:], {k:v for k,v in os.environ.items() 
             "FLAGSCALE_AGENT_BIN",
         ]
     }
+    if example in {"qwen36-hle-quick", "qwen36-hle-2node"}:
+        inherited.update(
+            FLAGSCALE_TRAINING_SOURCES="web_search,load_knowledge",
+            FLAGSCALE_TRAINING_KNOWLEDGE="other-run.json",
+        )
     env = {"HOME": str(tmp_path), "PATH": str(bindir), "TMPDIR": str(tmp_path), **inherited}
     env["FLAGSCALE_SKILL_ROLE"] = "unrelated/role"
 
@@ -138,12 +189,22 @@ print(json.dumps([os.getcwd(), sys.argv[1:], {k:v for k,v in os.environ.items() 
             assert argv == []
         else:
             assert len(argv) == 1 and str(task) in argv[0] and "task.yaml" not in argv[0]
+            if example == "qwen36-hle-2node":
+                assert argv[0].startswith(task.read_text().strip() + "\n")
+                assert argv[0].count("计分必传参数") == 1
         assert settings["FLAGSCALE_HOME"] == root + "/.flagscale"
         assert settings["FLAGSCALE_TASKS_DIR"] == root + "/ledger"
-        if example == "qwen36-hle-throughput":
+        if example in {"qwen36-hle-quick", "qwen36-hle-2node"}:
+            assert set(settings["FLAGSCALE_AGENT_DISABLED_TOOLS"].split(",")) == {
+                "memory_list",
+                "memory_read",
+                "memory_write",
+                "proposal",
+            }
+        if example in HLE_TASKS:
             assert "FLAGSCALE_SKILL_ROLE" not in settings
             if not interactive:
-                assert argv[0].startswith("$training-rsi ")
+                assert argv[0].split(maxsplit=1)[0] == "$training-rsi"
         else:
             assert settings["FLAGSCALE_SKILL_ROLE"] == "training-rsi/coordinator"
         assert not settings.keys() & inherited.keys()
@@ -151,5 +212,5 @@ print(json.dumps([os.getcwd(), sys.argv[1:], {k:v for k,v in os.environ.items() 
 
     first = launch()
     assert first != launch()
-    if example == "qwen36-hle-throughput":
+    if example in HLE_TASKS:
         assert launch(interactive=True) != first

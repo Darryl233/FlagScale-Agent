@@ -76,11 +76,11 @@ def graph(raw):
     return events
 
 
-def estimate(raw, *, candidate=None, zero=(), measured_ms=None):
+def estimate(raw, *, candidate=None, zero=(), measured_ms=None, scenarios=None):
     events = graph(raw)
     baseline = replay(events)
-    if candidate is not None and zero:
-        raise ValueError("choose either a second graph or zero-cost events")
+    if sum((candidate is not None, bool(zero), scenarios is not None)) > 1:
+        raise ValueError("choose one of a second graph, zero-cost events or scenarios")
     if candidate is not None or zero:
         result = replay(graph(candidate)) if candidate is not None else replay(events, zero)
         result.update(
@@ -90,6 +90,27 @@ def estimate(raw, *, candidate=None, zero=(), measured_ms=None):
         )
     else:
         result = baseline.copy()
+    if scenarios is not None:
+        if not isinstance(scenarios, dict) or not scenarios:
+            raise ValueError("scenarios must map names to event durations in ms")
+        result["scenarios"] = variants = {}
+        for label, times in scenarios.items():
+            if not isinstance(label, str) or not label or not isinstance(times, dict) or not times:
+                raise ValueError("each scenario needs a name and at least one event duration")
+            if missing := times.keys() - baseline["finish_ms"].keys():
+                raise ValueError(f"unknown events in {label}: {sorted(missing)}")
+            changed = [dict(e, ms=times[e["id"]]) if e["id"] in times else e for e in events]
+            trial = replay(changed)
+            variants[label] = dict(
+                assumed_ms=times,
+                duration_ms=trial["duration_ms"],
+                savings_ms=baseline["duration_ms"] - trial["duration_ms"],
+                path=trial["path"],
+                slack_ms={k: trial["slack_ms"][k] for k in times},
+            )
+        result["scenario_scope"] = (
+            "Counterfactual durations only. Original dependencies and queues retained."
+        )
     if measured_ms is not None:
         if (
             type(measured_ms) not in (float, int)
@@ -144,6 +165,11 @@ if __name__ == "__main__":
         type=argparse.FileType("r"),
         help="Alternate event graph with all changed costs and dependencies",
     )
+    variant.add_argument(
+        "--scenarios",
+        type=argparse.FileType("r"),
+        help="JSON object mapping each scenario to {event_id: duration_ms}",
+    )
     parser.add_argument(
         "--measured-ms", type=float, help="Measured parent step time for comparison"
     )
@@ -152,8 +178,15 @@ if __name__ == "__main__":
         candidate = json.load(args.candidate) if args.candidate else None
         if args.candidate and candidate is None:
             raise ValueError("expected candidate event graph")
+        scenarios = json.load(args.scenarios) if args.scenarios else None
+        if args.scenarios and scenarios is None:
+            raise ValueError("expected scenario mapping")
         result = estimate(
-            json.load(sys.stdin), candidate=candidate, zero=args.zero, measured_ms=args.measured_ms
+            json.load(sys.stdin),
+            candidate=candidate,
+            zero=args.zero,
+            measured_ms=args.measured_ms,
+            scenarios=scenarios,
         )
         print(json.dumps(result, allow_nan=False))
     except (KeyError, ValueError, TypeError, OverflowError, AttributeError) as exc:

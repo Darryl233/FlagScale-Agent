@@ -1,3 +1,5 @@
+> 部署示例。机器地址与目录为占位符。原样使用时不要连接设备或提交作业。请先复制任务书，按本轮授权替换机器、容器、路径和访问方式。
+
 # 在 Mac 上启动 HLE 纯文本吞吐实验
 
 ## 直接发给 FlagScale-Agent
@@ -5,7 +7,7 @@
 在当前分支新启动的 FlagScale-Agent 输入框中粘贴[任务书](README.md)全文，保留首行 `$training-rsi`，按一次回车。也可以在有仓库读取权限的会话中只发送下面这句话。仓库位置不同时替换绝对路径。
 
 ```text
-$training-rsi 请在当前会话读取并执行 /Users/baai/BAAI/FlagScale-Agent/tasks/training-rsi/qwen36-hle-throughput/README.md，完成预检、实际训练、自主优化和复验交付。
+$training-rsi 请在当前会话读取并执行 /path/to/FlagScale-Agent/tasks/training-rsi/qwen36-hle-throughput/README.md，完成预检、实际训练、自主优化和复验交付。
 ```
 
 这两种粘贴方式都会在首次模型请求前加载主角色的系统提示。派发时主 Agent 选定 Worker 角色后，框架会加载该角色的系统提示。无需手动设置角色环境变量。已有会话沿用原有历史目录和计划审阅设置。需要独立冷启动时用下方命令新开会话。

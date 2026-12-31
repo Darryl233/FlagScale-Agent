@@ -39,7 +39,10 @@ python3 "$s/profile/trace_summary.py" < events.json
 ```bash
 python3 "$s/prediction/critical_path.py" < events.json
 python3 "$s/prediction/critical_path.py" --candidate changed.json --measured-ms 15 < parent.json
+python3 "$s/prediction/critical_path.py" --scenarios times.json --measured-ms 15 < parent.json
 ```
+
+times.json 可写成 `{"a_only":{"a":2},"b_only":{"b":1},"joint":{"a":2,"b":1}}`。用图里的事件编号作为键，值为替换后的耗时，单位毫秒。每组从同一父图独立计算，保留原有依赖，返回模型步时、路径、变化事件的松弛量和相对父图的节省量。数值只描述给定假设。
 
 输入可以是事件数组，也可用以下格式附加已核实的依赖。`edges` 中每对 ID 按前驱、后继排列。多个来源可合并为同一事件数组，确保 ID 唯一并核对其属于同一次运行与测量窗口。
 
@@ -60,6 +63,17 @@ python3 "$s/prediction/live_memory.py" --candidate new.json --capacity capacity.
 
 两侧提供完整的分配数组，时间使用相同单位，存活区间左闭右开。别名共用逐卡底层存储标识和完整分配大小。容量是按 rank 编号索引的字节数对象，例如 `{"0":4096}`。按卡分别重算全程峰值，`delta_bytes` 为新峰值减旧峰值，`headroom_bytes` 为容量减新峰值。不会假定未观测分配为已知，输入不完整时不能据此确认实际余量。
 
+对连续、无填充的张量，可用本地 `shape` 和每元素字节数 `itemsize` 代替 `bytes`。例如同卡同时驻留的多层等形权重可将本地层数作为一个维度。存在填充、视图或池化时以底层实际 `bytes` 为准。`--breakdown` 展开各卡首次达到峰值时的存储明细，同一存储只出现一次。分别报告按形状估算和运行时实测的结果。
+
+```bash
+python3 "$s/prediction/live_memory.py" --breakdown <<'JSON'
+[
+  {"rank":0,"storage_id":"weights","start":0,"end":5,"shape":[4,8,16],"itemsize":2},
+  {"rank":0,"storage_id":"workspace","start":2,"end":3,"bytes":256}
+]
+JSON
+```
+
 ## 预测与实测
 
 ```bash
@@ -67,3 +81,8 @@ python3 "$s/prediction/residuals.py" predicted.json observed.json
 ```
 
 两个文件各含同单位的数值对象，例如 `{"step_ms":12.3,"peak_bytes":{"0":8000},"local_ms":{"op1":2}}`。只传需要比较的数字，按键及 rank 对齐。`residual` 为实测减预测，另列绝对误差与仅一侧提供的字段。工具不依据误差更新队列或调整预测。
+
+
+### 预测区间的核对
+
+residuals.py 对每个可比量分别计算。点预测的 residual 为实测减预测。区间预测用同单位的对象表示，如 `{"lower":75,"upper":86}`。返回的 residual_interval 是实测依次减去上界和下界，within_interval 表示是否落在闭区间内，distance 是到区间的最小绝对距离。缺失项单列，保留每个 rank 的原始数据和测量口径。

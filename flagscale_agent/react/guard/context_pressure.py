@@ -53,9 +53,14 @@ class ContextPressureGuard(Guard):
         "hard_reset",
     })
 
-    def __init__(self, working_window_tokens: int = 0):
+    def __init__(self, working_window_tokens: int = 0, *, memory_enabled: bool = True):
         self._need_hard_reset = False
         self._working_window_tokens = working_window_tokens
+        self._memory_enabled = memory_enabled
+        if not memory_enabled:
+            self._SAVE_TOOLS = frozenset(
+                name for name in self._SAVE_TOOLS if not name.startswith("memory_")
+            )
 
     @property
     def working_window_tokens(self) -> int:
@@ -63,6 +68,13 @@ class ContextPressureGuard(Guard):
 
     def _hard_reset_block(self, pct, evictable):
         """Shared hard_reset-required block (both call sites identical)."""
+        if not self._memory_enabled:
+            return GuardVerdict.block(
+                f"[Context pressure {pct}%] Save current evidence and constraints in "
+                "plan_update(notes='...'), then use hard_reset(reason='...').",
+                reason="hard_reset_required",
+                category="context_pressure_hard_reset",
+            )
         return GuardVerdict.block(
             f"[Context pressure {pct}% with only "
             f"{len(evictable)} evictable messages] "
@@ -128,6 +140,14 @@ class ContextPressureGuard(Guard):
             # Enough to evict — block until pressure < 50%
             if ctx.tool_name in self._SAVE_TOOLS:
                 return None
+            if not self._memory_enabled:
+                return GuardVerdict.block(
+                    f"[Context pressure {pct}%] Record progress in plan_update(notes='...') "
+                    "and use evict(indexes=[...]) to free space. Recover details with "
+                    f"recall_search and recall. Evictable: {evictable}",
+                    reason="evict_required",
+                    category="context_pressure_evict",
+                )
             return GuardVerdict.block(
                 f"[Context pressure {pct}% with "
                 f"{len(evictable)} evictable messages] "

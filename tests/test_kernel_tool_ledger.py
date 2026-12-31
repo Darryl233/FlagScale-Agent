@@ -92,6 +92,21 @@ def _one_turn(kernel):
     return list(kernel._recent_tool_history)
 
 
+def test_cache_breakdown_counts_once_for_inclusive_and_exclusive_usage():
+    for details in ({"input_tokens": 5000, "total_input_tokens": 5000}, {"input_tokens": 500}):
+        kernel = _make_kernel(["ok"])
+        deps = kernel.deps
+        response, _ = deps.call_llm_fn([], [])
+        deps.call_llm_fn = lambda *_args: (response, {
+            **details, "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 500,
+        })
+        deps.history.report_actual_tokens = MagicMock()
+        result = kernel.run_turn()
+        assert result.input_tokens == 5000
+        deps.history.report_actual_tokens.assert_called_once_with(5000)
+        assert deps.display.llm_done.call_args.args[1] == 5000
+
+
 class TestKernelToolLedger:
     def test_success_result_recorded(self):
         kernel = _make_kernel(["done: exit 0"])

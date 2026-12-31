@@ -30,6 +30,8 @@ def evidence(args):
         "external_id": ("External id",),
         "rf_id": ("Record function id",),
         "layer": ("layer", "layer_id", "Layer", "Layer ID"),
+        "phase": ("phase",),
+        "microbatch": ("microbatch",),
         "record_correlation": ("wait_on_cuda_event_record_corr_id",),
         "record_stream": ("wait_on_stream",),
     }.items():
@@ -67,6 +69,60 @@ def evidence(args):
     return result
 
 
+def _label_modules(markers, calls, devices, by_id):
+    """Resolve explicit host module scopes inside one normalized rank/step."""
+    import bisect
+    from collections import Counter
+
+    launches = Counter(
+        by_id[key].get("correlation") for group in calls.values() for _, key in group
+    )
+    selected = {}
+    for marker, layer in markers:
+        thread = marker.get("pid"), marker.get("tid")
+        if None in thread or marker.get("category") != "user_annotation":
+            marker.setdefault("gap", "missing_module_thread")
+            continue
+        entries = calls.get(thread, ())
+        start = marker["start_ns"]
+        end = start + marker["duration_ns"]
+        left = bisect.bisect_left(entries, (start,))
+        right = bisect.bisect_left(entries, (end,))
+        for ts, key in entries[left:right]:
+            launch = by_id[key]
+            if ts + launch["duration_ns"] > end:
+                continue
+            corr = launch.get("correlation")
+            targets = devices.get(corr, ())
+            if not targets:
+                continue
+            if launches[corr] != 1 or len(targets) != 1:
+                marker.setdefault("gap", "ambiguous_module_correlation")
+                continue
+            if ts > targets[0]["start_ns"]:
+                marker.setdefault("gap", "dispatch_after_device_start")
+                continue
+            # Refuse nested/overlapping scopes even when their labels match.
+            gid = targets[0]["id"]
+            selected[gid] = None if gid in selected else (layer, marker["id"], key)
+
+    for gid, match in selected.items():
+        gpu = by_id[gid]
+        info = gpu.get("evidence", {})
+        if match is None:
+            gpu.setdefault("gap", "ambiguous_module_scope")
+            continue
+        layer, marker, key = match
+        if "module_binding" in info or any(
+            v is not None and str(v) != layer for v in (gpu.get("layer"), info.get("layer"))
+        ):
+            gpu.setdefault("gap", "conflicting_module_layer")
+            continue
+        info = gpu.setdefault("evidence", {})
+        info.setdefault("layer", layer)
+        info["module_binding"] = dict(marker=marker, launch=key)
+
+
 def annotate(events, extra):
     """Bind recorded host ranges to unique dispatches. Never infer from nearest time."""
     import bisect
@@ -76,6 +132,7 @@ def annotate(events, extra):
     external = defaultdict(list)
     devices = defaultdict(list)
     calls = defaultdict(list)
+    modules = []
     for event in events:
         if event.get("category") in ("cuda_runtime", "cuda_driver", "hip_runtime", "hip_driver"):
             calls[event["pid"], event["tid"]].append((event["start_ns"], event["id"]))
@@ -129,6 +186,12 @@ def annotate(events, extra):
         if on == "host":
             bind(event, spec)
             continue
+        if on == "module":
+            layer = spec.get("layer")
+            if set(spec) != {"layer"} or not isinstance(layer, str) or not layer.strip():
+                raise ValueError("module marker requires only a nonempty layer name")
+            modules.append((event, layer))
+            continue
         if on != "device":
             raise ValueError("unknown marker target")
         if event.get("category") in ("kernel", "gpu_kernel", "gpu_memcpy", "gpu_memset", "Kernel"):
@@ -151,6 +214,8 @@ def annotate(events, extra):
             event["gap"] = "missing_or_ambiguous_device_binding"
     for key, values in extra.items():
         bind(by_id[key], values)
+    if modules:
+        _label_modules(modules, calls, devices, by_id)
     return events
 
 

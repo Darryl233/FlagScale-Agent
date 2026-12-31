@@ -230,6 +230,8 @@ def test_reuse_and_graph_validation(module, tool, tmp_path):
     links, gaps = module("tensor_dependencies").extract(rows)
     assert not gaps and {l["kind"] for l in links} == {"tensor_RAW", "tensor_WAR", "tensor_WAW"}
     assemble = module("dependency_graph").assemble
+    envelope = dict(rows[0], id="capture", category="Trace", ms=999, evidence={})
+    assert "capture" not in {r["id"] for r in assemble([*rows, envelope], [])["events"]}
     assert assemble(rows, [], ranks=[0, 1])["analysis"]["gaps"][0]["missing"] == [1]
     for field in ("step", "run"):
         with pytest.raises(ValueError, match="mixed"):

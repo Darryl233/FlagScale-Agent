@@ -116,6 +116,7 @@ def assemble(events, reports, *, ranks=(), sinks=(), serial_launches=False):
         raise ValueError("milestone ID collision")
     # Exclude unbound nested annotations and CPU wrapper ranges from the device graph.
     host = {
+        "Trace",  # Kineto profiler envelope, not an operation.
         "cpu_op",
         "user_annotation",
         "gpu_user_annotation",

@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from flagscale_agent.react.paths import get_tasks_dir
+from flagscale_agent.react.session import get_session_lock_holder
 from flagscale_agent.react.tools.base import Tool
 
 from .ledger import (
@@ -59,6 +60,11 @@ RESUMABLE_STATUSES = (REJECTED, FAILED)
 def child_session_dir(parent_session_dir: str, task_id: str) -> str:
     """The nested session dir of `task_id` under `parent_session_dir`."""
     return os.path.join(parent_session_dir, SUBAGENTS_DIRNAME, task_id)
+
+
+def session_busy(parent_session_dir: str, session_id: str) -> bool:
+    """A reported worker may still be saving its last turn under the session lock."""
+    return get_session_lock_holder(child_session_dir(parent_session_dir, session_id)) is not None
 
 
 @dataclass
@@ -109,11 +115,7 @@ def _parent_is_dead(ledger: TaskLedger, parent_task_id: Optional[str],
     prec = ledger.get(parent_task_id)
     if prec is not None and prec.status in ACTIVE_STATUSES:
         return False
-    from flagscale_agent.react.session import get_session_lock_holder
-    pdir = child_session_dir(adopter_session_dir, parent_task_id)
-    if get_session_lock_holder(pdir) is not None:
-        return False
-    return True
+    return not session_busy(adopter_session_dir, parent_task_id)
 
 
 def authorize(caller_task_id: Optional[str], tgt: ResumeTarget,
@@ -217,8 +219,10 @@ class ResumeChildTool(Tool):
     description = (
         "Resume a directly-spawned child (or, by ADOPTING an orphaned subtree "
         "whose parent is dead, a descendant) WITH A MESSAGE. The child keeps its "
-        "existing history and continues in-context — used when its result was "
-        "REJECTED or it reported being stuck. Authorization: the direct parent "
+        "history and continues the same REJECTED or FAILED task. The message "
+        "does not change the goal, permissions, output_ptr or acceptance checks. "
+        "For a different deliverable or revised checks, use a new contract. "
+        "The direct parent "
         "may always resume; an ancestor only by adoption while the immediate "
         "parent is dead."
     )
@@ -278,7 +282,10 @@ class ResumeChildTool(Tool):
         # Validate the original role before reopening a failed child.
         try:
             env = self._spawn._build_env(contract)
-        except ValueError as e:
+            if getattr(self._spawn, "training", None) is not None:
+                sid = self._spawn._bind_worker_session(contract, env)
+                tgt.session_dir = child_session_dir(self._session_dir, sid)
+        except (ValueError, OSError) as e:
             return f"ERROR: contract validation failed: {e}"
 
         # Reopen the child (REJECTED/FAILED -> RUNNING) BEFORE the fork so the

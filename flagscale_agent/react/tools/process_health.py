@@ -64,8 +64,8 @@ def get_process_health(proc_pid: int) -> dict:
             'zombie': bool,
             'cpu_percent': float,
             'memory_mb': float,
-            'num_children': int,
-            'children_alive': int,
+            'num_children': int | None,  # None when enumeration was denied
+            'children_alive': int | None,
         }
     """
     try:
@@ -111,6 +111,10 @@ def get_process_health(proc_pid: int) -> dict:
             children = p.children(recursive=True)
             num_children = len(children)
             alive_children = sum(1 for c in children if c.is_running())
+        except PermissionError:
+            # Sandboxed Darwin can deny the pid map while parent reads succeed.
+            children = []
+            num_children = alive_children = None
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             children = []
             num_children = 0
@@ -343,7 +347,8 @@ def should_kill_process(
     # context) can make the final call.
     #     Keep the advisory signal but do NOT state a hard kill follows: past
     #     6 minutes this rule (and the ≥12-stall rule below) still only advises.
-    if not output_changed and 6 <= stall_count < 12 and elapsed_seconds > 120:
+    parent_only = proc_health.get('num_children', 0) is None
+    if not parent_only and not output_changed and 6 <= stall_count < 12 and elapsed_seconds > 120:
         return False, _esc(
             f"Process output has been frozen (identical) for {stall_count * 30}s "
             f"despite {proc_health['cpu_percent']:.0f}% CPU activity. "
@@ -367,6 +372,10 @@ def should_kill_process(
             f"OOM killer terminated processes {output_anomalies['killed_count']} times. "
             "Reduce parallelism (e.g., make -j1 instead of make -j) or increase memory."
         )
+
+    if parent_only:
+        # Missing descendants cannot establish a child-count drop or tree-wide inactivity.
+        return False, _esc("Child activity unknown. Parent counters alone cannot establish a hang.")
 
     # 1b. FROZEN OUTPUT — advisory (downgraded from hard kill). The process is
     #     alive (poll() is None) and output has been byte-for-byte identical

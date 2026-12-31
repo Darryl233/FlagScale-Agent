@@ -86,7 +86,10 @@ def _make_agent(monkeypatch, *, readers_on: bool):
     """
     from flagscale_agent.react.agent import WorkerAgent
 
+    from types import SimpleNamespace
+
     agent = object.__new__(WorkerAgent)
+    agent._prompt_builder = SimpleNamespace(training=False)
     agent.history = _Recorder()
     agent._task_statement_readers = TaskStatementReadersTool(
         provider=_StubProvider(), task_text=""

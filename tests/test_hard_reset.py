@@ -18,6 +18,36 @@ import pytest
 from flagscale_agent.react.history import HistoryManager
 
 
+@pytest.mark.parametrize("anthropic", [False, True])
+def test_summary_omits_inflight_reset_but_replays_real_call_and_result(anthropic):
+    hm = HistoryManager()
+    hm.set_system_prompt("sys")
+    hm.append({"role": "user", "content": "task"})
+    hm.pin_skill("example", "active manual")
+    if anthropic:
+        call = {"role": "assistant", "content": [{"type": "tool_use", "id": "r",
+                                                  "name": "hard_reset", "input": {}}]}
+        result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r",
+                                               "content": "reset complete"}]}
+    else:
+        call = {"role": "assistant", "content": "", "reasoning_content": "fixture",
+                "tool_calls": [{"id": "r", "function": {"name": "hard_reset"}}]}
+        result = {"role": "tool", "tool_call_id": "r", "content": "reset complete"}
+
+    hm.append(call)
+    assert [m["role"] for m in hm.summary_messages()] == ["system", "user"]
+    assert hm.messages[-1]["role"] == "assistant"
+    hm.hard_reset("resume task", preserve_last_n=1)
+    hm.append(result)
+    sent = hm.get_messages()
+    assert [m["role"] for m in sent] == ["system", "user", "assistant", result["role"]]
+    assert "active manual" in str(sent[1]["content"])
+    assert sent[2].get("reasoning_content") == call.get("reasoning_content")
+    assert sent[-1]["content"] == result["content"]
+    assert hm.summary_messages() == sent
+    assert any(m.get("_reset_ack") for m in hm._full_log)
+
+
 def _make_hm_with_messages(n: int) -> HistoryManager:
     """Helper: create a HistoryManager with system prompt + n messages."""
     hm = HistoryManager()

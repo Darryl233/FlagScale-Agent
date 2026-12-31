@@ -27,8 +27,8 @@ def prompt(name):
     return (PROMPTS / f"{name}.md").read_text(encoding="utf-8").strip()
 
 
-@pytest.mark.parametrize("role", ["coordinator", "attribution", "design", "experiment"])
-def test_static_prompt_adds_only_bundled_common_and_role(tmp_path, monkeypatch, role):
+@pytest.mark.parametrize("role", ["coordinator", "researcher", "attribution", "experiment"])
+def test_static_prompt_adds_only_bundled_location_common_and_role(tmp_path, monkeypatch, role):
     assert '<skill name="training-rsi">' in SkillManager([str(SKILLS)]).load("training-rsi")
     # Neither a same-name skill override nor a user-supplied guide is system text.
     external = tmp_path / "training-rsi"
@@ -49,10 +49,16 @@ def test_static_prompt_adds_only_bundled_common_and_role(tmp_path, monkeypatch, 
     builder = PromptBuilder(skills)
     for _ in range(2):
         builder.refresh(history, {"training-rsi": "untrusted manual"})
-        expected = original.removesuffix(dashboard) + "\n\n" + prompt("common")
-        assert history.messages == [
-            {"role": "system", "content": expected + "\n\n" + prompt(role) + dashboard}
-        ]
+        location = (
+            f"Active skill directory on this host: {str(PROMPTS.parent)!r}\n"
+            "Resolve the skill's relative file references here. Do not search parent "
+            "directories or unrelated workspaces to locate the skill."
+        )
+        expected = "\n\n".join((prompt("common"), prompt(role), location))
+        system = history.messages[0]["content"]
+        assert system.startswith(expected + "\nTools in this session:")
+        assert dashboard not in system
+        assert original.removesuffix(dashboard) not in system
         assert "untrusted instructions" not in history.messages[0]["content"]
         assert "untrusted manual" not in history.messages[0]["content"]
 
@@ -60,16 +66,17 @@ def test_static_prompt_adds_only_bundled_common_and_role(tmp_path, monkeypatch, 
 @pytest.mark.parametrize(
     "spec",
     [
-        "training-rsi/../design",
-        "../design",
+        "training-rsi/design",
+        "training-rsi/../researcher",
+        "../researcher",
         "training-rsi/..",
-        "/tmp/design",
-        "training-rsi\\design",
-        "training-rsi/design.md",
+        "/tmp/researcher",
+        "training-rsi\\researcher",
+        "training-rsi/researcher.md",
         "training-rsi/common",
         "training-rsi/missing",
         "missing/role",
-        "training-rsi/design\n",
+        "training-rsi/researcher\n",
         "",
     ],
 )
@@ -116,7 +123,10 @@ def spec(directory, **constraints):
     )
 
 
-@pytest.mark.parametrize("role", ["../../design", "training-rsi/unknown", None, True, ["design"]])
+@pytest.mark.parametrize(
+    "role",
+    ["../../researcher", "training-rsi/design", "training-rsi/unknown", None, True, ["researcher"]],
+)
 def test_bad_contract_rejected_before_spawn(tmp_path, role):
     ledger = TaskLedger(str(tmp_path / "tasks"))
     spawn = SpawnWorkerTool(agent_bin="unused", ledger=ledger)
@@ -158,8 +168,11 @@ assert not result.startswith("ERROR"), result
     session = str(tmp_path / "session")
     ledger = TaskLedger(str(tmp_path / "tasks"))
     spawn = SpawnWorkerTool(agent_bin=str(executable), ledger=ledger, session_dir=session)
+    parent_message = tmp_path / "parent-resume"
+    parent_message.write_text("Only for the parent")
+    monkeypatch.setenv("FLAGSCALE_RESUME_PATH", str(parent_message))
     ordinary = spec(tmp_path / "plain")
-    ordinary["_env"] = {SKILL_ROLE_ENV: "training-rsi/design"}
+    ordinary["_env"] = {SKILL_ROLE_ENV: "training-rsi/researcher"}
     worker = spec(tmp_path / "special", role="diverger", skill_role="training-rsi/attribution")
     # This task must be resumed after the parent rejects its first report.
     worker["acceptance"][0]["check"] += f" && test -f {shlex.quote(str(tmp_path / 'ready'))}"
@@ -169,6 +182,7 @@ assert not result.startswith("ERROR"), result
     assert plain.passed and child.status == "REJECTED", (plain, child)
     baseline = json.loads(Path(plain.output_ptr).read_text())
     assert baseline["skill_role"] is None and prompt("common") not in baseline["system"]
+    assert baseline["resume"] is None
 
     def check_child(message):
         data = json.loads(Path(child.output_ptr).read_text())
@@ -196,7 +210,7 @@ assert not result.startswith("ERROR"), result
 
 
 def test_three_native_workers_append_to_shared_db(tmp_path, monkeypatch, module):
-    """A fixed fixture per role, using the native dispatch subprocess and report_result."""
+    """Two researchers and an experiment worker write to the shared database concurrently."""
     store = module("records")
     shared = tmp_path / "search"
     shared.mkdir()
@@ -218,7 +232,7 @@ from flagscale_agent.react.config import AgentConfig
 agent=WorkerAgent(AgentConfig(provider="openai",api_key="unused"),_provider=Mock())
 out=Path(os.environ["FLAGSCALE_OUTPUT_DIR"])/"out.json"
 role=os.environ["FLAGSCALE_SKILL_ROLE"].split("/")[1]
-kind={"attribution":"point","design":"plan","experiment":"run"}[role]
+kind=out.parent.name
 row=dict(kind=kind,id=role,data={"file":str(out)},links={"origin":["plan/base@1"]})
 script=Path(__file__).parent/"records.py"
 db=out.parent.parent/"search"/"state.sqlite"
@@ -239,8 +253,8 @@ assert not result.startswith("ERROR"),result
         agent_bin=str(worker), ledger=ledger, session_dir=str(tmp_path / "session")
     )
     jobs = []
-    for role in ("attribution", "design", "experiment"):
-        child = spec(tmp_path / role, skill_role=f"training-rsi/{role}")
+    for kind, role in [("point", "researcher"), ("plan", "researcher"), ("run", "experiment")]:
+        child = spec(tmp_path / kind, skill_role=f"training-rsi/{role}")
         child["constraints"]["writable"].append(str(shared))
         jobs.append(child)
     results = dispatch_many(
@@ -250,5 +264,5 @@ assert not result.startswith("ERROR"),result
     refs = {json.loads(Path(r.output_ptr).read_text())["refs"][0] for r in results}
     snapshot = store.read(db, "native")
     assert snapshot["revision"] == 4
-    assert refs == {"run/experiment@1", "point/attribution@1", "plan/design@1"}
+    assert refs == {"run/experiment@1", "point/researcher@1", "plan/researcher@1"}
     assert refs == {r["ref"] for r in snapshot["records"] if r["author"] != "main"}

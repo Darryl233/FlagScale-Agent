@@ -1,5 +1,7 @@
 # TrainingRSI 脚本与职责
 
+> 本文记录早期角色和脚本设计。当前分支请参阅[容器部署](training-rsi-container.md)和 [TrainingRSI Skill](../flagscale_agent/skills/training-rsi/SKILL.md)。
+
 执行主体是 FlagScale-Agent。用户提供一份 Markdown 任务书，主会话直接阅读，用原生计划、Shell、文件和 Worker 工具推进实验。三类 Worker 通过本轮结构化状态共享证据。每个工具可独立调用。现有任务书包括 [HLE 纯文本吞吐](../tasks/training-rsi/qwen36-hle-throughput/README.md)、[多源长序列](../tasks/training-rsi/qwen36-h100/README.md)和[昇腾双机](../tasks/training-rsi/qwen36-ascend/README.md)。
 
 | 位置 | 职责 |

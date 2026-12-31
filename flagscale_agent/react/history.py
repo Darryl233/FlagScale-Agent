@@ -214,6 +214,7 @@ class HistoryManager:
         # Hard reset state
         self._index_offset: int = 0
         self._reset_count: int = 0
+        self.context_revision = 0
         # Legacy properties (kept for compatibility, no longer used for compaction)
         self._compaction_count: int = 0
         self._compaction_happened: bool = False
@@ -235,6 +236,26 @@ class HistoryManager:
         # Tag message with its external index (full_log position + 1; 0 = system prompt)
         message["_ext_idx"] = len(self._full_log)  # 1-based: full_log[-1] is at position len-1, ext = len
 
+    def record_tool_advisory(self, message, attached_to, text):
+        """Audit a context annotation without rewriting the original tool response."""
+        index = message.get("_ext_idx")
+        if not attached_to or type(index) is not int or not 1 <= index <= len(self._full_log):
+            return
+        entry = self._full_log[index - 1]
+        # Restored legacy sessions may have missing or different external indexes.
+        content = entry.get("content")
+        if entry.get("role") == "tool":
+            if entry.get("tool_call_id") != attached_to:
+                return
+        elif not isinstance(content, list) or not any(
+            isinstance(item, dict) and item.get("type") == "tool_result"
+            and item.get("tool_use_id") == attached_to for item in content
+        ):
+            return
+        entry.setdefault("_tool_advisories", []).append(
+            {"attached_to": attached_to, "text": text}
+        )
+
     def set_system_prompt(self, content: str):
         """Replace or prepend the system message."""
         if self._messages and self._messages[0].get("role") == "system":
@@ -244,37 +265,48 @@ class HistoryManager:
 
     def pin_skill(self, name: str, content: str):
         """Keep one rendered manual per active skill, separate from tool batches."""
+        current = None
         for msg in self._messages:
             if msg.get("_skill") == name:
-                if msg["content"] == content and not msg.get("_evicted"):
+                if current is None and msg["content"] == content and not msg.get("_evicted"):
                     msg["_pin"] = True
-                    return
-                # A new rendering (e.g. different parameters) supersedes this one.
-                msg.pop("_pin", None)
-                msg.pop("_skill")
-        self.append({"role": "user", "content": content, "_skill": name, "_pin": True})
+                    current = msg
+                else:
+                    self._retire_manual(msg)
+        if current is None:
+            self.append({"role": "user", "content": content, "_skill": name, "_pin": True})
+
+    def _retire_manual(self, msg):
+        # Keep external indexes and the audit trail stable, without resending
+        # superseded instructions or charging them to the working window.
+        msg.pop("_pin", None)
+        msg["_retired_skill"] = msg.pop("_skill")
+        self._actual_input_tokens = 0
 
     def unpin_skill(self, name: str):
         """Release the previous role's manual without altering the audit log."""
         for msg in self._messages:
             if msg.get("_skill") == name:
-                msg.pop("_pin", None)
-                msg.pop("_skill")
+                self._retire_manual(msg)
 
-    def restore_skill(self, name: str, content: str):
-        """Recover a pre-pin manual at its original index when the audit log has it."""
-        for msg in reversed(self._messages):
-            if msg.get("role") != "user":
+    def restore_skill(self, name: str, content: str, *, keep_rendering: bool = False):
+        """Recover legacy tags, then keep only the selected rendering in the prompt."""
+        for msg in self._messages:
+            if msg.get("role") != "user" or msg.get("_retired_skill"):
                 continue
-            if msg.get("_evicted"):
-                index = msg.get("_ext_idx", 0)
-                if self.recall_from_full_log(index) != content:
-                    continue
+            # Older checkpoints lost the tag on unpin. Only the audit copy
+            # can identify those messages without matching genuine user text.
+            index = msg.get("_ext_idx", 0)
+            if not msg.get("_skill") and not msg.get("_pin"):
+                original = self._full_log[index - 1] if 0 < index <= len(self._full_log) else {}
+                if original.get("_skill") == name or original.get("content") == content:
+                    msg["_skill"] = name
+            if msg.get("_skill") != name:
+                continue
+            if msg.get("_evicted") and self.recall_from_full_log(index) == content:
                 self.recall_message(index, content)
-            if msg.get("_skill") == name or msg["content"] == content:
-                # Keep the original parameter rendering if one was saved.
-                msg.update(_skill=name, _pin=True)
-                return
+            if keep_rendering and msg.get("_pin") and not msg.get("_evicted"):
+                content = msg["content"]
         self.pin_skill(name, content)
 
     def report_actual_tokens(self, input_tokens: int):
@@ -288,14 +320,37 @@ class HistoryManager:
         - estimated: character-based estimation of all current messages
         - actual: last API-reported input tokens (reset on eviction since it becomes stale)
         """
-        estimated = sum(_message_tokens(m) for m in self._messages)
+        estimated = sum(_message_tokens(m) for m in self._messages if not m.get("_retired_skill"))
         actual = self._actual_input_tokens or 0
         total = max(estimated, actual)
         return total / self.working_window
 
     def get_messages(self) -> List[Dict[str, Any]]:
         """Return messages list. No aging or compaction — evict/recall handles context."""
-        return _validate_tool_pairs(list(self._messages))
+        # Reset acknowledgments are local bookkeeping. Replaying one as a
+        # model turn breaks providers that require the original reasoning.
+        visible = []
+        for pos, msg in enumerate(self._messages):
+            if msg.get("_retired_skill") or msg.get("_reset_ack"):
+                continue
+            if msg.get("_evicted") and msg.get("role") == "assistant":
+                # Eviction markers were never model replies. Replaying them as
+                # assistant text fails on reasoning gateways. Keep a local index
+                # marker without copying prior model text into user instructions.
+                index = msg.get("_ext_idx", pos)
+                visible.append({"role": "user", "content": f"[evicted | index={index} | role=assistant]"})
+                continue
+            visible.append(msg)
+        return _validate_tool_pairs(visible)
+
+    def summary_messages(self) -> List[Dict[str, Any]]:
+        """Take a provider-facing snapshot without the tool batch requesting the reset."""
+        messages = self.get_messages()
+        # A reset can run inside a tool call, before any of that batch's
+        # replies are appended. The summary is a separate model request.
+        if messages and messages[-1].get("role") == "assistant" and _has_tool_use(messages[-1]):
+            messages.pop()
+        return messages
 
     def pop_last_assistant(self) -> Optional[Dict[str, Any]]:
         """Remove and return the trailing assistant message from the REAL history.
@@ -404,6 +459,7 @@ class HistoryManager:
 
         total = len(self._messages)
         self._reset_count += 1
+        self.context_revision += 1
 
         # Identify system prompt
         system_msg = None
@@ -420,10 +476,11 @@ class HistoryManager:
         cont_msg = {"role": "user", "content": continuation_message}
         ack_msg = {
             "role": "assistant",
+            "_reset_ack": True,
             "content": (
                 "Understood. I've read the continuation summary and will resume work. "
-                "If I need more context, I'll check conversation_full.json, "
-                "plan_status(), or memory_list()."
+                "If I need more context, I'll check this session's conversation_full.json "
+                "or plan_status()."
             ),
         }
 
@@ -626,6 +683,7 @@ class HistoryManager:
         msg["content"] = placeholder
         msg["_evicted"] = True
         msg["_evicted_tokens"] = tokens
+        self.context_revision += 1
 
         # Invalidate actual tokens — stale after eviction
         self._actual_input_tokens = 0
@@ -703,12 +761,15 @@ class HistoryManager:
     def _can_evict(self, pos: int) -> bool:
         """Use the same pin checks for suggestions, explicit indexes and paired swaps."""
         msg = self._messages[pos]
+        # Retired manuals are already absent from the provider's context.
+        # Swapping them again would report savings that never occurred.
         if (msg.get("role") == "system" or msg.get("_pin") or msg.get("_evicted")
+                or msg.get("_retired_skill")
                 or pos >= len(self._messages) - 4):
             return False
         if msg.get("role") == "assistant" and _has_tool_use(msg):
             peer = self._messages[pos + 1]
-            if peer.get("role") == "user" and peer.get("_pin"):
+            if peer.get("role") == "user" and (peer.get("_pin") or peer.get("_retired_skill")):
                 return False
         if pos and msg.get("role") == "user" and _is_tool_result(msg):
             peer = self._messages[pos - 1]
@@ -719,7 +780,7 @@ class HistoryManager:
     def get_evictable_indexes(self) -> List[int]:
         """Return external indexes of messages that can be evicted, in order.
 
-        Excludes system, pinned, already evicted and recent messages.
+        Excludes system, pinned, retired, already evicted and recent messages.
         Returns external indexes (_ext_idx) for use by the LLM.
         """
         return [msg.get("_ext_idx", i) for i, msg in enumerate(self._messages)

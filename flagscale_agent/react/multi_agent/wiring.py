@@ -69,11 +69,32 @@ TASK_ROLE_ENV = "FLAGSCALE_TASK_ROLE"
 # When present, the worker RE-ENTERS its existing session and treats this text as
 # the next user turn instead of the original contract.
 RESUME_PATH_ENV = "FLAGSCALE_RESUME_PATH"
+# A new task in an existing worker conversation. Unlike resume_child, its
+# permissions, acceptance and output are entirely those of a new contract.
+CONTINUE_SESSION_ENV = "FLAGSCALE_CONTINUE_SESSION"
 
 
 def is_worker() -> bool:
     """True when this process is a spawned worker (env carries a task id)."""
     return bool(os.environ.get(TASK_ID_ENV))
+
+
+def retire_contracts(messages, task_id: str) -> None:
+    """Keep prior findings in context, but expire old instructions in the live view.
+
+    Raw contracts remain in the task ledger and the append-only audit log.
+    Older workers did not stamp their pinned contract with _worker_contract.
+    """
+    for msg in messages:
+        if msg.get("role") != "user" or not msg.get("_pin") or msg.get("_skill"):
+            continue
+        if msg.get("_worker_contract") == task_id:
+            continue
+        msg.pop("_pin")
+        text = msg.get("content")
+        if isinstance(text, str) and (msg.get("_worker_contract") or "# Task contract task_id=" in text):
+            goal = text.partition("\n## Goal\n")[2].partition("\n## Constraints\n")[0]
+            msg["content"] = "[Previous delegation, historical goal only]\n" + goal.strip()
 
 
 def resolve_resume_query() -> Optional[str]:
@@ -119,7 +140,21 @@ def resolve_worker_query(query: Optional[str]) -> Optional[str]:
     if not is_worker():
         return query
     prefix = _role_prefix_for_env()
+    if os.environ.get("FLAGSCALE_TRAINING_SESSION"):
+        prefix = "[TrainingRSI] Follow this delegation only. Return the artifact via report_result.\n"
     cpath = os.environ.get(CONTRACT_PATH_ENV)
+    if os.environ.get(CONTINUE_SESSION_ENV):
+        if not cpath:
+            raise ValueError("continuing worker requires the current task contract")
+        contract_text = Path(cpath).read_text(encoding="utf-8")
+        if not contract_text.startswith(f"# Task contract task_id={os.environ[TASK_ID_ENV]}\n"):
+            raise ValueError("worker continuation contract does not match the current task")
+        return (
+            prefix + "New turn in the same investigation. Previous work is historical evidence "
+            "only. All previous permissions, outputs and acceptance checks have expired. "
+            "Use only the current contract and submit a fresh report_result.\n"
+            + contract_text
+        )
     if cpath and Path(cpath).exists():
         try:
             contract_text = Path(cpath).read_text(encoding="utf-8")

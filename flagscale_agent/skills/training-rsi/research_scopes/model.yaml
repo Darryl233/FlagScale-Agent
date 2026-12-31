@@ -1,0 +1,70 @@
+# 模型层初始分工模板。只读当前调用的证据，不要求每个模型都包含下面的单元。
+# 每项的键名是稳定的研究单元名，aliases 是已知的模块名，covers 说明研究边界。
+# 清点者收到规则和完整清单，单元负责人只收到自己负责的范围。
+inventory: >-
+  按训练源码中实际启用的 Block 类型清点。相同类型的层、前向、反向、重算及不同 Shape 共用负责人。
+  MoE 细分为下列三个单元，核实路由、分发与专家调用后分别列出。
+  内部算子、通用 Linear 和未归属的时间不单列，保留在证据中。
+  handoff.modules 只填有依据的单元名。未列出的架构按同一粒度自定名，说明输入、输出和源码依据。
+  若某个子问题值得独立研究，可在报告中提出拆分建议。
+
+units:
+  full_attention:
+    aliases: [self_attention, multi_head_attention, mha]
+    covers: 全注意力，含 QKV、位置编码、注意力计算与输出投影
+  grouped_query_attention:
+    aliases: [gqa]
+    covers: 分组查询注意力整体
+  multi_head_latent_attention:
+    aliases: [mla, mla_self_attention]
+    covers: 多头潜在注意力整体
+  linear_attention:
+    aliases: [linear_attn]
+    covers: 线性注意力整体，已识别具体算法时按算法命名
+  gated_delta_net:
+    aliases: [gdn, linear_attention.gated_delta_net]
+    covers: Gated DeltaNet 整体，含门控、序列状态和投影
+  dense_ffn:
+    aliases: [dense_mlp, feed_forward, ffn]
+    covers: 稠密前馈网络整体
+  moe.router:
+    aliases: [router, topk_router, moe_gating, moe_topk, moe_aux_loss]
+    covers: 专家选择、权重和辅助损失，含 gating、TopK、routing map
+  moe.token_dispatcher:
+    aliases: [token_dispatcher, moe_dispatcher, moe_alltoall, moe_permute, moe_unpermute, moe_alltoall_token_dispatcher, moe_allgather_token_dispatcher, moe_flex_token_dispatcher]
+    covers: Token 分发与聚合，含重排、All-to-All、拆分计数与同步
+  moe.experts:
+    aliases: [experts, routed_experts, shared_expert, shared_experts, moe_routed_experts, moe_shared_expert, grouped_mlp]
+    covers: 路由和共享专家计算，含 Grouped GEMM、激活和梯度
+  embedding:
+    aliases: [word_embeddings, token_embedding, embed_tokens]
+    covers: 输入嵌入
+  output_projection_loss:
+    aliases: [lm_head, output_layer_loss_cross_entropy, output_layer, vocab_parallel_cross_entropy, cross_entropy]
+    covers: 语言模型输出投影和损失联合研究，含交叉熵及反向
+  optimizer_grad_sync:
+    aliases: [optimizer, grad_sync, optimizer_and_grad_sync]
+    covers: 梯度同步和参数更新联合研究
+
+# 只有粗标签时沿用原始 Block 名，避免从下级路径猜测算法或专家类型。
+blocks: [attn, attention, moe, mlp]
+
+# 这些标签单独出现时缺少归属。它们仍在原始采样或回执中，不能据此猜测模型结构。
+unassigned:
+  - linear_and_layernorm_linear
+  - in_layer_other_checkpoint_fwd_bwd
+  - outside_layer_other
+  - other
+  - linear
+  - layernorm
+  - qkv
+  - topk
+  - softmax
+  - matmul
+  - gemm
+  - grouped_gemm
+  - permute
+  - unpermute
+  - alltoall
+  - gating
+  - aux_loss

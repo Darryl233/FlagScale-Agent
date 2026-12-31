@@ -60,6 +60,7 @@ from .contract import (
     resolve_role,
     role_spec,
 )
+from .wiring import CONTINUE_SESSION_ENV
 from .ledger import (
     ACTIVE_STATUSES,
     DEADLINE_MISSED,
@@ -751,6 +752,10 @@ class SpawnWorkerTool(Tool):
     # ── helpers exposed for testability ──────────────────────────────────────
     def _build_env(self, c: Contract) -> Dict[str, str]:
         env = dict(os.environ)
+        # A resume message belongs to the receiving session only. A new child
+        # must read its own contract, even when the parent has just resumed.
+        env.pop("FLAGSCALE_RESUME_PATH", None)
+        env.pop(CONTINUE_SESSION_ENV, None)
         env["FLAGSCALE_TASK_ID"] = c.id
         env["FLAGSCALE_TASK_DEPTH"] = str(c.depth)
         # Stamp the CHILD's own role tag (empty for an ordinary worker). The
@@ -782,6 +787,45 @@ class SpawnWorkerTool(Tool):
                 Path(self._session_dir) / SUBAGENTS_DIRNAME)
             env["FLAGSCALE_SESSION_ID"] = c.id
         return env
+
+    def _bind_worker_session(self, c: Contract, env: dict[str, str]) -> str:
+        """Bind an immutable task to a conversation chosen by the parent's runtime."""
+        from .resume import session_busy
+
+        runtime_env = self.training.child_env(c)
+        sid = runtime_env.get("FLAGSCALE_SESSION_ID", c.id)
+        env.update(runtime_env)
+        if sid == c.id:
+            return sid
+        if not self._session_dir or not isinstance(sid, str) or not re.fullmatch("[0-9a-f]{12}", sid):
+            raise ValueError("invalid worker session binding")
+        owner = self._ledger.get(sid)
+        original = owner.contract if owner else None
+        if (not original or original.parent != c.parent
+                or original.constraints.get("role") != c.constraints.get("role")
+                or original.constraints.get("skill_role") != c.constraints.get("skill_role")
+                or (original.constraints.get("investigation") or sid) != c.constraints.get("investigation")):
+            raise ValueError("worker session belongs to a different parent, role or investigation")
+        folder = Path(self._session_dir) / SUBAGENTS_DIRNAME / sid
+        history = folder / "conversation.json"
+        if folder.parent.is_symlink() or folder.is_symlink() or any(
+            (folder / name).is_symlink()
+            for name in ("conversation.json", "conversation_full.json", "worker.log", ".session.lock")
+        ):
+            raise ValueError("untrusted worker session directory")
+        if owner.status in ACTIVE_STATUSES:
+            raise ValueError(f"worker session {sid} is still busy")
+        # Direct spawn/dispatch_many may arrive after acceptance but before
+        # the worker's final save + exit. Wait for the writer, never force it.
+        until = time.monotonic() + WATCH_INTERVAL
+        while session_busy(self._session_dir, sid):
+            if time.monotonic() >= until:
+                raise ValueError(f"worker session {sid} is still busy")
+            time.sleep(0.05)
+        if not history.is_file():
+            raise ValueError(f"missing history for worker session {sid}")
+        env[CONTINUE_SESSION_ENV] = sid
+        return sid
 
     def worker_log_path(self, task_id: str) -> Path:
         """The worker's stdout/stderr log file for `task_id`.
@@ -968,7 +1012,10 @@ class SpawnWorkerTool(Tool):
 
         # ── 6. long contract goes to a FILE; argv carries only the path ──
         contract_path = Path(tdir) / "contract.prompt"
+        session_id = c.id
         try:
+            if getattr(self, "training", None) is not None:
+                session_id = self._bind_worker_session(c, env)
             contract_path.write_text(_render_contract(c), encoding="utf-8")
         except Exception as e:
             self._safe_fail(c.id, f"failed to write contract file: {e}")
@@ -976,9 +1023,13 @@ class SpawnWorkerTool(Tool):
 
         # ── 7. spawn (tty-safe) ──────────────────────────────────────────────
         if _env:
-            env.update({k: v for k, v in _env.items() if k != SKILL_ROLE_ENV})
+            env.update({k: v for k, v in _env.items()
+                        if k not in (SKILL_ROLE_ENV, CONTINUE_SESSION_ENV)
+                        and not k.startswith(("FLAGSCALE_TRAINING_", "FLAGSCALE_SESSION_",
+                                              "FLAGSCALE_TASK", "FLAGSCALE_OUTPUT_DIR",
+                                              "FLAGSCALE_RESUME_PATH"))})
         env["FLAGSCALE_CONTRACT_PATH"] = str(contract_path)
-        log_path = self.worker_log_path(c.id)
+        log_path = self.worker_log_path(session_id)
         # Freeze the log location on the TASK, not on the caller's session: a
         # later resume/adoption may run under a DIFFERENT session dir, and it
         # must append to THIS file so the audit trail is not split. Best-effort.
@@ -989,7 +1040,7 @@ class SpawnWorkerTool(Tool):
             pass
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_fh = open(log_path, "w", encoding="utf-8")
+            log_fh = open(log_path, "a" if session_id != c.id else "w", encoding="utf-8")
         except Exception as e:
             self._safe_fail(c.id, f"failed to open worker.log: {e}")
             return f"ERROR: failed to open worker.log: {e}"

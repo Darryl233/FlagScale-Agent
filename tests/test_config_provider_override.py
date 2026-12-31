@@ -4,6 +4,32 @@ import pytest
 from flagscale_agent.react.config import AgentConfig
 
 
+@pytest.mark.parametrize("role", [None, "sample/editor"])
+@pytest.mark.parametrize("explicit_path", [False, True])
+def test_cli_uses_configured_provider_for_parent_and_child(monkeypatch, tmp_path, role, explicit_path):
+    from typer.testing import CliRunner
+    from unittest.mock import Mock
+    from flagscale_agent.cli import app
+    from flagscale_agent.react import agent
+
+    config = tmp_path / "agent.yaml"
+    config.write_text("provider: openai\nmodel: configured\nbase_url: https://model.invalid/v1\n")
+    monkeypatch.setenv("FLAGSCALE_AGENT_CONFIG", str(config))
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.delenv("FLAGSCALE_SKILL_ROLE", raising=False)
+    if role:
+        monkeypatch.setenv("FLAGSCALE_SKILL_ROLE", role)
+    worker = Mock()
+    monkeypatch.setattr(agent, "WorkerAgent", worker)
+    args = ["--config", str(config)] if explicit_path else []
+    result = CliRunner().invoke(app, [*args, "test"])
+    assert result.exit_code == 0, result.exception
+    cfg = worker.call_args.args[0]
+    assert (cfg.provider, cfg.model, cfg.base_url, cfg.api_key) == (
+        "openai", "configured", "https://model.invalid/v1", "test",
+    )
+
+
 def test_provider_override_openai(monkeypatch, tmp_path):
     """Test that provider='openai' override correctly switches to OpenAI config."""
     # Set up environment

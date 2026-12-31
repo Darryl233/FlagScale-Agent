@@ -50,14 +50,25 @@ def summarize(rows, first, last, elapsed_ms=None, peak=None):
         mean_step_ms=elapsed / n,
         timing_source="wall" if elapsed_ms is not None else "logged_steps",
     )
-    tokens = series("tokens")
-    if tokens:
-        if not all(type(x) is int for x in tokens):
-            raise ValueError("expected integer tokens")
-        out.update(tokens=sum(tokens), tokens_s=sum(tokens) * 1000 / elapsed)
+    # A workload size does not establish how many tokens contributed to loss.
+    tokens, positions = series("tokens"), series("positions")
+    for key, counts in (("tokens", tokens), ("positions", positions)):
+        if counts:
+            if not all(type(x) is int for x in counts):
+                raise ValueError(f"expected integer {key}")
+            out[key] = sum(counts)
+            out[key + "_s"] = out[key] * 1000 / elapsed
+    if any(t > p for t, p in zip(tokens, positions)):
+        raise ValueError("effective tokens exceed positions in a step")
     rates = series("tflops_per_gpu")
     if rates:
-        out["mean_tflops_per_gpu"] = statistics.mean(rates)
+        if not times:
+            raise ValueError("per-step TFLOP/s requires the matching per-step duration")
+        # Sum the work represented by each step, then divide by the selected
+        # window's duration. A short step must not get the same weight as a long one.
+        out["mean_tflops_per_gpu"] = math.fsum(
+            rate * duration for rate, duration in zip(rates, times)
+        ) / elapsed
     if peak is not None:
         if not rates:
             raise ValueError("missing per-device TFLOP/s")

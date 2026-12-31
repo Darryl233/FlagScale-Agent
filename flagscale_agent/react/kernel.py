@@ -77,6 +77,7 @@ class KernelDeps:
     # turn counter, which advances once per user message — NOT per LLM
     # iteration and not on the prompt builder's intra-turn rebuilds, so a
     # gate that requires a HUMAN reply can tell the two apart.
+    training: Any = None
     user_turn_count_fn: Callable | None = None
     time_budget_stats_fn: Callable | None = None  # () -> {elapsed, budget, remaining, pct} | None
     # Hard wall-clock stop: when the injected budget stats report remaining <= 0,
@@ -300,6 +301,8 @@ class AgentKernel:
         result = KernelResult()
         d = self.deps
         max_iter = d.config.max_iterations
+        if d.training:
+            d.training.finish = None
         turn_start = time.time()
 
         self._interrupted = False
@@ -328,6 +331,7 @@ class AgentKernel:
         # the nudge/retry loop iterates INSIDE this call and is not affected.
         self._last_toolcall_ts = None
         self._idle_think_rounds = 0
+        self._empty_output_retries = 0
         # Cap-escalation streak: consecutive runtime-cap trips in THIS turn that
         # were answered with more pure thinking. Reset per turn.
         self._cap_text_streak = 0
@@ -510,7 +514,17 @@ class AgentKernel:
 
                 # ── LLM call ──
                 d.display.thinking()
+                try:
+                    batch = d.training.deliver(d.history) if d.training else []
+                except PermissionError as exc:
+                    d.display.thinking_clear()
+                    d.history.append({"role": "assistant", "content": str(exc)})
+                    print(str(exc), flush=True)
+                    result.stop_reason = "workspace_scope_error"
+                    break
                 messages = d.history.get_messages()
+                if d.training:
+                    messages = d.training.request_context(messages)
                 self._t0 = time.time()
 
                 try:
@@ -567,12 +581,21 @@ class AgentKernel:
                     result.stop_reason = f"llm_error: {e}"
                     break
 
+                if batch and (response.get("content") or response.get("tool_calls")):
+                    try:
+                        d.training.acknowledge(batch)
+                    except Exception as exc:
+                        display.warn(f"Evidence delivery unconfirmed, will redeliver: {exc}")
                 elapsed = time.time() - getattr(self, "_t0", time.time())
                 in_tok = usage.get("input_tokens") or 0
                 out_tok = usage.get("output_tokens") or 0
                 cache_read = usage.get("cache_read_input_tokens") or 0
                 cache_create = usage.get("cache_creation_input_tokens") or 0
-                total_in_tok = in_tok + cache_read + cache_create
+                total_in_tok = usage.get("total_input_tokens")
+                if total_in_tok is None:
+                    # Providers with exclusive input counts report cache hits
+                    # and writes separately. Inclusive totals take precedence.
+                    total_in_tok = in_tok + cache_read + cache_create
                 result.input_tokens += total_in_tok
                 result.output_tokens += out_tok
                 if total_in_tok:
@@ -834,11 +857,16 @@ class AgentKernel:
                             else:
                                 d.display.warn(f"Empty LLM output (retry {empty_retries + 1}/3), auto-continuing...")
                         else:
-                            # Exhausted empty-output budget (genuine empty /
-                            # reasoning-only response, nothing to re-inject
-                            # into a working retry loop).
+                            # Keep the audit entry, but do not resume with an
+                            # empty assistant message in the working context.
+                            d.history.pop_last_assistant()
                             self._empty_output_retries = 0
                             result.stop_reason = "empty_output_max_retries"
+                            d.display.warn(
+                                "Turn paused after repeated empty responses. "
+                                "No answer or tool call was returned on the last attempt. "
+                                "Check the latest task state before resuming."
+                            )
                             break
 
                         # ── Retry budget passed: remove the dead assistant
@@ -1054,6 +1082,15 @@ class AgentKernel:
                                         f"{_cap_tail}\n"
                                         "</previous_reasoning>"
                                     )
+                        elif empty_retries == 2:
+                            # Two attempts to resume made no visible progress.
+                            # Keep the final retry short and allow a plain reply.
+                            nudge = (
+                                "[system: repeated empty response detected. Return a "
+                                "brief answer or take one small authorized action now. "
+                                "If blocked, state the blocker. Check existing work "
+                                "before repeating any action.]"
+                            )
                         elif was_reasoning_only:
                             # Many providers (e.g. GLM Anthropic-compat endpoint)
                             # DROP assistant thinking blocks from the input, so
@@ -1418,6 +1455,9 @@ class AgentKernel:
                 # call whose result text is the executor's own error prefix, so
                 # an evidence gate can tell execution from REAL execution.
                 self._record_tool_ledger(tool_calls, results, blocked_indices)
+                if len(blocked_indices) < len(tool_calls):
+                    # Only consecutive empty replies share the retry budget.
+                    self._empty_output_retries = 0
 
                 # Edit-churn stop-rule (FORBIDDEN_STOP_AFTER): a run of edit-
                 # family calls with NO successful non-edit execution between
@@ -1532,6 +1572,23 @@ class AgentKernel:
 
                 if d.on_tool_results_fn:
                     d.on_tool_results_fn(tool_calls, results)
+
+                if d.training and d.training.actor != "main" and any(
+                    tc["name"] == "report_result" and answer.startswith("reported task ")
+                    for tc, answer in zip(tool_calls, results)
+                ):
+                    result.stop_reason = "training_reported"
+                    break
+
+                if d.training and d.training.finish is not None:
+                    outcome, summary = d.training.finish
+                    d.training.finish = None
+                    if len(tool_calls) == 1 and tool_calls[0]["name"] == "research":
+                        d.history.append({"role": "assistant", "content": summary})
+                        print(summary, flush=True)
+                        result.stop_reason = "training_" + outcome
+                        break
+                    d.inject_message_fn("Send research finish alone after reviewing the other results.")
 
                 # A round whose every call was BLOCKED produced no state, so it
                 # is an idle round-trip like any other: run the same gate the

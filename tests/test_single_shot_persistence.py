@@ -128,3 +128,31 @@ def test_sigterm_handler_persists_before_exit(tmp_path, monkeypatch):
     assert os.path.exists(_conv_path(session_dir)), (
         "SIGTERM handler must persist conversation.json before exit"
     )
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.parametrize(
+    "outcome",
+    ["llm_error: provider rejected request", "exception", "workspace_scope_error", "training_reported"],
+)
+def test_headless_exit_after_checkpoint(tmp_path, monkeypatch, resumed, outcome):
+    from flagscale_agent.react.kernel import KernelResult
+
+    agent, session_dir = _make_agent(tmp_path, monkeypatch)
+    agent._inject_context = Mock()
+    agent._restore_for_resume = Mock()
+    monkeypatch.setattr("flagscale_agent.react.agent.resolve_resume_query",
+                        lambda: "continue" if resumed else None)
+    if outcome == "exception":
+        agent._kernel.run_turn = Mock(side_effect=RuntimeError("boom"))
+    else:
+        agent._kernel.run_turn = Mock(return_value=KernelResult(stop_reason=outcome))
+
+    if outcome == "training_reported":
+        agent.run(single_shot_query="task")
+    else:
+        with pytest.raises(SystemExit) as error:
+            agent.run(single_shot_query="task")
+        assert error.value.code == 1
+    assert agent._restore_for_resume.call_count == int(resumed)
+    assert os.path.isfile(_conv_path(session_dir))

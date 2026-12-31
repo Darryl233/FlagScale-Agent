@@ -162,11 +162,22 @@ class TestShellTool:
         result = tool.execute(command=123)
         assert "ERROR" in result
 
-    def test_self_kill_protection(self):
-        tool = ShellTool()
-        result = tool.execute(command="pkill -9 flagscale_agent")
-        # Should rewrite command, not actually kill agent
-        assert "flagscale" not in result or "xargs" in result or "(no output)" in result or "no process" in result.lower()
+    def test_self_kill_protection(self, monkeypatch):
+        # Never execute a process-name kill against unrelated local sessions.
+        from flagscale_agent.react.tools import shell
+        calls = []
+
+        def capture(args, **kwargs):
+            calls.append(args if isinstance(args, str) else args[-1])
+            raise OSError("test intercepted shell launch")
+
+        monkeypatch.setattr(shell, "_get_agent_pids", lambda: {1234})
+        monkeypatch.setattr(shell.subprocess, "Popen", capture)
+        ShellTool().execute(command="pkill -9 flagscale_agent")
+        [rewritten] = calls
+        assert "pkill" not in rewritten
+        assert "grep -Ev" in rewritten and "1234" in rewritten
+        assert "xargs -r kill -9" in rewritten
 
 
 class TestProtectSelfKillLiteralPid:
@@ -317,6 +328,16 @@ class TestStripTrailingPipe:
 
 
 class TestToolRegistry:
+    def test_excluded_tools_stay_unavailable_after_reregistration(self):
+        registry = ToolRegistry(disabled=["read_file"])
+        for _ in range(2):
+            registry.register(ReadFileTool())
+        assert registry.all_tools() == []
+        assert registry.to_schemas() == registry.to_schemas("anthropic") == []
+        assert registry.to_schemas_filtered("openai", {"read_file"}) == []
+        with pytest.raises(KeyError):
+            registry.execute("read_file", path="unavailable")
+
     def test_register_and_get(self):
         reg = ToolRegistry()
         reg.register(ReadFileTool())

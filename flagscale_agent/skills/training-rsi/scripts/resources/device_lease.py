@@ -54,7 +54,26 @@ def _leases(*, applicant=None):
         yield db, leases
 
 
-def lease(root, devices, owner, operation):
+def held_by(root):
+    """Read reservations for exactly one bound workspace. No creation or recovery writes."""
+    current = LOCK_DIR / "devices.sqlite"
+    require(not current.is_symlink(), "unexpected device lease symlink")
+    try:
+        current.stat()
+    except FileNotFoundError:
+        return []
+    grouped = {}
+    with closing(sqlite3.connect(current.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "SELECT owner, gpu FROM leases WHERE root=? ORDER BY owner, gpu",
+            (str(Path(root).resolve()),),
+        )
+        for owner, device in rows:
+            grouped.setdefault(owner, []).append(device)
+    return [dict(owner=owner, devices=devices) for owner, devices in grouped.items()]
+
+
+def lease(root, devices, owner, operation, *, distinguish_local=False):
     require(operation in ("acquire", "release", "show"), "unknown lock operation")
     key = str(Path(root).resolve()), owner
     require(isinstance(owner, str) and owner, "missing run owner")
@@ -68,10 +87,16 @@ def lease(root, devices, owner, operation):
     with _leases(applicant=key if operation == "acquire" else None) as (db, leases):
         if operation == "show":
             # Return the requested IDs only, without printing any owner or directory.
-            return {
-                d: "free" if d not in leases else "owned" if leases[d] == key else "busy"
-                for d in devices
-            }
+            def status(device):
+                if device not in leases:
+                    return "free"
+                if leases[device] == key:
+                    return "owned"
+                if distinguish_local and leases[device][0] == key[0]:
+                    return "same_workspace_other_owner"
+                return "busy"
+
+            return {d: status(d) for d in devices}
         held = {device for device, who in leases.items() if who == key}
         require(not held or held == set(devices), "device set changed for existing lease")
         require(all(leases.get(d, key) == key for d in devices), "device locked by another run")

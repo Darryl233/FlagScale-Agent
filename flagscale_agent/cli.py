@@ -97,11 +97,9 @@ def main(
 
     from flagscale_agent.react.config import AgentConfig
     from flagscale_agent.react.agent import WorkerAgent
-    # Native children receive a contract, not the parent's CLI flags. In a
-    # skill-role session, preserve the configured endpoint unless overridden.
+    # AgentConfig supplies the default provider. A missing CLI override must
+    # preserve the same configured endpoint for the parent and its children.
     skill_role = os.environ.get("FLAGSCALE_SKILL_ROLE")
-    if not skill_role and provider is None:
-        provider = "anthropic"
     if config:
         cfg = AgentConfig.from_yaml(str(config))
         # Always apply CLI overrides

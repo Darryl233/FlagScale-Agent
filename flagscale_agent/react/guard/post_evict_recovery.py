@@ -49,7 +49,8 @@ class PostEvictRecoveryGuard(Guard):
     name = "post_evict_recovery"
     priority = 15  # High priority — context loss is critical
 
-    def __init__(self):
+    def __init__(self, *, memory_enabled: bool = True):
+        self._memory_enabled = memory_enabled
         self._evicted_count = 0
         self._needs_recovery = False
         self._reminded = False
@@ -102,6 +103,13 @@ class PostEvictRecoveryGuard(Guard):
             return None
 
         self._reminded = True
+        if not self._memory_enabled:
+            return GuardVerdict.inject(
+                "[PostEvictRecovery] Review plan_status() and use recall_search and "
+                "recall to recover the current session's task, constraints and evidence.",
+                reason="heavy_eviction_detected",
+                category="post_evict_recovery",
+            )
         return GuardVerdict.inject(
             f"[PostEvictRecovery] You just evicted {self._evicted_count}+ messages — "
             f"significant context was lost. Restore your working state:\n"

@@ -77,5 +77,34 @@ def test_probe_only_selected_container_and_partial_smi_failure(tmp_path, tool):
     assert "error" in facts["devices"]
     args = facts["container"]["stdout"].splitlines()
     assert args[:3] == ["container", "inspect", "--format"]
-    assert args[-1] == "mine" and "Env" not in args[3] and "Mounts" in args[3]
+    assert args[4:] == ["mine"]
+    fields = {
+        "id": "Id",
+        "image": "Image",
+        "running": "State.Running",
+        "privileged": "HostConfig.Privileged",
+        "network_mode": "HostConfig.NetworkMode",
+        "ipc_mode": "HostConfig.IpcMode",
+        "shm_size_bytes": "HostConfig.ShmSize",
+        "ulimits": "HostConfig.Ulimits",
+        "mounts": "Mounts",
+    }
+    # Reconstruct the selected keys. A broad .Config or .HostConfig dump
+    # could expose credentials even if the display is filtered later.
+    template = args[3]
+    for field in fields.values():
+        template = template.replace("{{json ." + field + "}}", json.dumps(field))
+    assert json.loads(template) == fields
     tool("probe_devices", "--container", "x;date", code=2)
+
+
+def test_compute_query_uses_device_associations_only(tool, tmp_path):
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    smi.chmod(0o700)
+    facts = json.loads(tool("probe_devices", "--nvidia", env={"PATH": str(tmp_path)}))
+    assert facts["compute"]["stdout"].splitlines() == [
+        "--query-compute-apps=gpu_uuid,pid,used_memory",
+        "--format=csv",
+    ]
+    assert "container" not in facts

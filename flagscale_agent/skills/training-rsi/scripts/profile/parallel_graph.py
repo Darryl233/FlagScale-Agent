@@ -16,6 +16,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 HOST = {
+    "Trace",  # Kineto profiler envelope, not an operation.
     "cpu_op",
     "user_annotation",
     "gpu_user_annotation",
@@ -155,6 +156,7 @@ def shard(job):
     sources = {}
     unchecked = []
     names = {}
+    categories = Counter()
     with index(out / f"{slot}.sqlite") as db:
         edges = Edges(db)
         db.executescript("""
@@ -189,6 +191,7 @@ def shard(job):
             comm = info.get("collective") or info.get("pipeline") or {}
             layer = info.get("layer", row.get("layer"))
             category = row.get("category")
+            categories[category or "<unlabeled>"] += 1
             active[i] = bool(category not in HOST or info or key in shared)
             name = row["name"]
             sid = names.setdefault(name, len(names))
@@ -267,6 +270,7 @@ def shard(job):
         reports=sources,
         unbound=unchecked,
         labeled_layers=db_layer_count(rows),
+        category_counts=dict(categories),
     ), shared
 
 
@@ -333,7 +337,9 @@ def build(args):
     require(any(e["included"] for e in entries), "no linked work")
     ranks = sorted({s["rank"] for s in entries})
     if args.ranks is not None:
-        require(set(args.ranks) == set(ranks), "rank inventory mismatch")
+        require(sorted(args.ranks) == ranks, "rank inventory mismatch")
+    rank_by_scope = {s["scope"]: s["rank"] for s in entries}
+    cross_rank_links = 0
     with index(out / "shared.sqlite") as db:
         edges = Edges(db)
         for path in args.report:
@@ -343,6 +349,13 @@ def build(args):
             check(report, [e["sha256"] for e in entries], args.allow_unbound)
             if args.serial_launches and any(e["kind"] == "launch" for e in report["links"]):
                 raise ValueError("pass launch evidence with each shard for --serial-launches")
+            if len(ranks) > 1:
+                # Shared reports can contain local edges too. Count actual rank crossings.
+                cross_rank_links += sum(
+                    rank_by_scope[edge["src"].rpartition(":")[0]]
+                    != rank_by_scope[edge["dst"].rpartition(":")[0]]
+                    for edge in report["links"]
+                )
             edges.report(report, lookup)
             del report
         join = edges.save(out / "shared.edges")
@@ -357,6 +370,9 @@ def build(args):
         run=entries[0]["run"],
         step=entries[0]["step"],
         ranks=ranks,
+        rank_inventory_supplied=args.ranks is not None,
+        included_ranks=sorted({s["rank"] for s in entries if s["included"]}),
+        cross_rank_links=cross_rank_links,
         events=offset,
         included=sum(s["included"] for s in entries),
         serial_launches=args.serial_launches,

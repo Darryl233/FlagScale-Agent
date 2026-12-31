@@ -202,6 +202,19 @@ def _run_health_judge_bounded(fn, args, kwargs, timeout=_HEALTH_JUDGE_TIMEOUT_SE
     return result.get("value")
 
 
+def _health_activity(sample, cpu):
+    if sample['num_children'] is None:
+        return (
+            f"CPU {sample['cpu_percent']:.0f}%, memory {sample['memory_mb']:.0f} MB "
+            "(parent only), child activity unknown (permission denied)"
+        )
+    return (
+        f"CPU {cpu:.0f}% (whole process tree), "
+        f"memory {sample['memory_mb']:.0f} MB (whole tree), "
+        f"live child processes {sample['children_alive']} of {sample['num_children']}"
+    )
+
+
 class _HealthEvaluator:
     """One tick of the health/liveness decision, extracted so BOTH the
     synchronous monitor loop and the ShellJobsTool background poller can run
@@ -267,7 +280,7 @@ class _HealthEvaluator:
             _sample_age is not None
             and _sample_age > 3 * _PROCESS_HEALTH_TIMEOUT_SECS
         )
-        if _stale:
+        if _stale and (proc_health is None or proc_health['num_children'] is not None):
             _base_cpu = self._prev_cpu_time if self._prev_cpu_time is not None else 0.0
             _base_io = self._prev_io_bytes if self._prev_io_bytes is not None else 0.0
             proc_health = {
@@ -284,11 +297,12 @@ class _HealthEvaluator:
             self._last_health_seq = _sample_seq
 
         output_anomalies = detect_output_anomalies(recent_text)
-        if proc_health['num_children'] > 0:
+        tree_visible = proc_health['num_children'] is not None
+        if tree_visible and proc_health['num_children'] > 0:
             self._had_children = True
 
         _now_health = time.time()
-        if self._prev_cpu_time is None:
+        if not tree_visible or self._prev_cpu_time is None:
             progress_signals = None
         else:
             progress_signals = {
@@ -301,7 +315,7 @@ class _HealthEvaluator:
                 self._tree_cpu_pct = max(
                     0.0, progress_signals['cpu_time_delta'] / _wall_dt * 100.0,
                 )
-        self._prev_cpu_time = proc_health.get('cpu_time', 0.0)
+        self._prev_cpu_time = proc_health.get('cpu_time', 0.0) if tree_visible else None
         self._prev_io_bytes = proc_health.get('io_bytes', 0.0)
         self._prev_rss_mb = proc_health.get('memory_mb', 0.0)
         self._prev_health_time = _now_health
@@ -327,18 +341,14 @@ class _HealthEvaluator:
             progress_signals=progress_signals,
             idle_count=self.idle_count,
         )
-        self._prev_num_children = proc_health['num_children']
+        if tree_visible:
+            self._prev_num_children = proc_health['num_children']
 
         _cpu_display = (
             self._tree_cpu_pct if progress_signals is not None
             else proc_health['cpu_percent']
         )
-        activity = (
-            f"CPU {_cpu_display:.0f}% (whole process tree), "
-            f"memory {proc_health['memory_mb']:.0f} MB (whole tree), "
-            f"live child processes {proc_health['children_alive']}"
-            f" of {proc_health['num_children']}"
-        )
+        activity = _health_activity(proc_health, _cpu_display)
 
         return {
             'status': 'ok',
@@ -894,11 +904,23 @@ class ShellTool(Tool):
         if _SELF_KILL_RE.search(command):
             command = _protect_self_kill(command)
 
+        # Durable attempts must retain the protected shell command verbatim.
+        protected_command = command
         # Trailing pipe optimization
         command, post_fn = _strip_trailing_pipe(command)
 
         try:
             run_env = {**os.environ, **self._env} if self._env else dict(os.environ)
+            runtime = getattr(self, "training", None)
+            if runtime is not None:
+                from ..training.observer import shell_environment, submit
+                run_env = shell_environment(run_env)
+                if "attempt" in kwargs:
+                    runtime.ensure()
+                    attempt = kwargs["attempt"]
+                    issue = attempt.get("investigation") if runtime.actor == "main" else runtime.issue
+                    return submit(runtime.store, runtime.actor, issue, protected_command,
+                                  attempt, run_env, grant=runtime.grant)
             # Encourage line-buffered output from children so long-running
             # commands (make/gcc/etc.) stream progress incrementally instead of
             # full-buffering into the pipe and dumping everything only at exit.
@@ -1153,7 +1175,7 @@ class ShellTool(Tool):
                     #      (masking a real hang) or accumulate it (false-kill).
                     #      Skip the whole health/kill block; idle_count is left
                     #      untouched until the next fresh sample arrives.
-                    if _stale:
+                    if _stale and (proc_health is None or proc_health['num_children'] is not None):
                         _base_cpu = _prev_cpu_time if _prev_cpu_time is not None else 0.0
                         _base_io = _prev_io_bytes if _prev_io_bytes is not None else 0.0
                         proc_health = {
@@ -1174,7 +1196,8 @@ class ShellTool(Tool):
                     output_anomalies = detect_output_anomalies(recent_text)
                     
                     # Track if we ever had children
-                    if proc_health['num_children'] > 0:
+                    tree_visible = proc_health['num_children'] is not None
+                    if tree_visible and proc_health['num_children'] > 0:
                         _had_children = True
 
                     # Liveness deltas across sampling points (support A):
@@ -1182,7 +1205,7 @@ class ShellTool(Tool):
                     # a positive delta proves the process is actually working —
                     # this vetoes heuristic kills. None on the first sample.
                     _now_health = time.time()
-                    if _prev_cpu_time is None:
+                    if not tree_visible or _prev_cpu_time is None:
                         progress_signals = None  # no baseline yet
                     else:
                         progress_signals = {
@@ -1205,7 +1228,7 @@ class ShellTool(Tool):
                                 0.0,
                                 progress_signals['cpu_time_delta'] / _wall_dt * 100.0,
                             )
-                    _prev_cpu_time = proc_health.get('cpu_time', 0.0)
+                    _prev_cpu_time = proc_health.get('cpu_time', 0.0) if tree_visible else None
                     _prev_io_bytes = proc_health.get('io_bytes', 0.0)
                     _prev_rss_mb = proc_health.get('memory_mb', 0.0)
                     _prev_health_time = _now_health
@@ -1242,7 +1265,8 @@ class ShellTool(Tool):
                     )
                     
                     # Update child count for next iteration
-                    _prev_num_children = proc_health['num_children']
+                    if tree_visible:
+                        _prev_num_children = proc_health['num_children']
 
                     if should_kill:
                         _health_sampler.stop()
@@ -1298,12 +1322,7 @@ class ShellTool(Tool):
                             _tree_cpu_pct if progress_signals is not None
                             else proc_health['cpu_percent']
                         )
-                        activity = (
-                            f"CPU {_cpu_display:.0f}% (whole process tree), "
-                            f"memory {proc_health['memory_mb']:.0f} MB (whole tree), "
-                            f"live child processes {proc_health['children_alive']}"
-                            f" of {proc_health['num_children']}"
-                        )
+                        activity = _health_activity(proc_health, _cpu_display)
                         # Bounded call: a stalled LLM gateway must never freeze
                         # the monitor loop. On timeout we get None and skip the
                         # judge this round, so the heartbeat below still fires on
@@ -1453,6 +1472,8 @@ class ShellJobsTool(Tool):
     """
 
     name = "shell_jobs"
+    # An optional notification source can end a wait without consuming the job.
+    wait_update = None
     description = (
         "List, poll, wait on, or kill background shell jobs (started with "
         "shell(background=true) or auto-detached from a long healthy command). "
@@ -1676,13 +1697,26 @@ class ShellJobsTool(Tool):
             f"Output:\n{partial}"
         )
 
+    def _wait_notification(self, jobs):
+        if self.wait_update is None:
+            return None
+        try:
+            notice = self.wait_update()
+        except Exception:
+            # Advisory only. Keep normal polling and health checks operational.
+            return None
+        if not notice or any(not job.running for job in jobs):
+            return None
+        handles = ", ".join(job.job_id for job in jobs)
+        return (f"Wait returned for a new update: {notice}\n"
+                f"Handles kept: {handles}. No cancellation or output consumed. "
+                "Use poll or wait to retrieve the results.")
+
     def _block_for(self, job, cap):
         """Block up to `cap` seconds on ONE job, keeping the health tick alive.
 
-        Returns (finished, killed_text). `killed_text` is non-None when the
-        health monitor terminated the job mid-wait. This is the single place
-        the in-wait supervision loop lives, so `wait` and `wait_any` cannot
-        drift apart (and a hang is still caught inside ANY bounded wait).
+        Returns (finished, immediate_reply). A notification does not change
+        the job's lifecycle. Health termination retains its existing reply.
         """
         deadline = time.time() + cap
         # Cadence for the in-wait health tick: at most once per sampler
@@ -1693,6 +1727,11 @@ class ShellJobsTool(Tool):
         while time.time() < deadline:
             if not job.running:
                 break
+            if self.wait_update is not None:
+                if notice := self._wait_notification([job]):
+                    return False, notice
+                if not job.running:
+                    break
             if time.time() >= _next_tick:
                 tick = self._health_tick(job)
                 if tick['kill'] and job.running:
@@ -1783,9 +1822,9 @@ class ShellJobsTool(Tool):
                 return f"{header}\n{body}{self._drain_job_events(job)}"
 
             if action == "wait":
-                finished, killed = self._block_for(job, cap)
-                if killed is not None:
-                    return killed
+                finished, reply = self._block_for(job, cap)
+                if reply is not None:
+                    return reply
                 # The two joins flush the last output chunks, but on a job that
                 # is STILL RUNNING they cost a fixed extra second (both threads
                 # are alive, so each join waits its full timeout). That is worth
@@ -1868,6 +1907,11 @@ class ShellJobsTool(Tool):
         while time.time() < deadline:
             if any(not j.running for j in jobs):
                 break
+            if self.wait_update is not None:
+                if notice := self._wait_notification(jobs):
+                    return notice
+                if any(not j.running for j in jobs):
+                    break
             if time.time() >= _next_tick:
                 for j in jobs:
                     tick = self._health_tick(j)

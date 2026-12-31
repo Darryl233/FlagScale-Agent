@@ -4,9 +4,37 @@
 import json
 import os
 import tempfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
+
+
+@pytest.mark.parametrize("anthropic", [True, False])
+def test_context_advisory_has_separate_audit_trail(session_dir, anthropic):
+    from flagscale_agent.react.agent import WorkerAgent
+
+    agent = _make_agent_mock(session_dir)
+    h = agent.history
+    if anthropic:
+        h.append({"role": "assistant", "content": [{"type": "tool_use", "id": "x"}]})
+        h.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "x", "content": "raw"}
+        ]})
+    else:
+        h.append({"role": "assistant", "tool_calls": [{"id": "x"}], "content": ""})
+        h.append({"role": "tool", "tool_call_id": "x", "content": "raw"})
+    old = json.dumps(h._full_log[-1]["content"])
+    for note in ["first notice", "another notice"]:
+        WorkerAgent._append_advisory(agent, note)
+    assert "first notice" in str(h.get_messages()[-1]["content"])
+    assert "_tool_advisories" not in h.get_messages()[-1]
+    assert json.dumps(h._full_log[-1]["content"]) == old
+    assert h._full_log[-1]["_tool_advisories"] == [
+        {"attached_to": "x", "text": "first notice"},
+        {"attached_to": "x", "text": "another notice"},
+    ]
+    h.record_tool_advisory({"_ext_idx": 1}, "x", "unrelated")
+    assert "_tool_advisories" not in h._full_log[0]
 
 
 @pytest.fixture
@@ -18,14 +46,15 @@ def session_dir():
 
 def _make_agent_mock(session_dir):
     """Create a minimal agent-like object with real history."""
-    from flagscale_agent.react.history import HistoryManager
     from flagscale_agent.react.agent import WorkerAgent
+    from flagscale_agent.react.history import HistoryManager
 
     agent = MagicMock()
     agent.history = HistoryManager(max_context_tokens=200000)
     agent._session_id = "test123"
     agent._session_dir = session_dir
     agent._session_lock_fd = None  # no real lock held by this fake agent
+    agent._training = None  # A generic session has no active training profile.
     agent._loaded_skills = set()
     agent._session_input_tokens = 0
     agent._session_output_tokens = 0

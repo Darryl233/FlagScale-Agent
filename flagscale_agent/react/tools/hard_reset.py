@@ -71,6 +71,8 @@ class HardResetTool(Tool):
         # Execute hard reset
         self._agent._hard_reset_context()
 
+        if getattr(self._agent, "_training", None) is not None:
+            return "Training context restored. Reconcile plan_status and any in-flight attempts."
         return (
             f"Hard reset complete. Reason: {reason}. "
             f"Context cleared and rebuilt with continuation summary. "

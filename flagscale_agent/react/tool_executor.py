@@ -207,6 +207,37 @@ def tool_display_summary(tool_name: str, arguments: dict) -> str:
     return ""
 
 
+def _file_target(call):
+    """Group native file calls by file identity or resolved path before creation."""
+    if call["name"] not in {"edit_file", "write_file", "read_file"}:
+        return None
+    path = call.get("arguments", {}).get("path")
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        info = os.stat(path)
+        return ("inode", info.st_dev, info.st_ino)
+    except (OSError, ValueError):
+        try:
+            return ("path", os.path.normcase(os.path.realpath(path)))
+        except (OSError, ValueError):
+            return None  # Leave invalid arguments to the tool's own checks.
+
+
+def _ordered_groups(calls):
+    """Keep calls on a mutated file in request order. Other work stays parallel."""
+    if not any(tc["name"] in {"edit_file", "write_file"} for _, tc in calls):
+        return [[pair] for pair in calls]
+    targets = {i: _file_target(tc) for i, tc in calls}
+    writes = {targets[i] for i, tc in calls if tc["name"] in {"edit_file", "write_file"}}
+    groups = {}
+    for i, tc in calls:
+        target = targets[i]
+        key = target if target is not None and target in writes else i
+        groups.setdefault(key, []).append((i, tc))
+    return list(groups.values())
+
+
 class ToolExecutor:
     """Executes tools with batching, dedup, guards, and parallel dispatch.
 
@@ -352,10 +383,17 @@ class ToolExecutor:
             display.parallel_tools_finish()
             return results
 
-        with ThreadPoolExecutor(max_workers=min(len(to_run), 4)) as pool:
-            futures = {pool.submit(_run_quiet, i, tc): i for i, tc in to_run}
+        # An edit reads and rewrites the entire file. Concurrent edits can both
+        # return success while one truncates or overwrites the other's result.
+        def _run_group(group):
+            return [(i, _run_quiet(i, tc)) for i, tc in group]
+
+        groups = _ordered_groups(to_run)
+        with ThreadPoolExecutor(max_workers=min(len(groups), 4)) as pool:
+            futures = [pool.submit(_run_group, group) for group in groups]
             for future in as_completed(futures):
-                results[futures[future]] = future.result()
+                for i, result in future.result():
+                    results[i] = result
 
         display.parallel_tools_finish()
 

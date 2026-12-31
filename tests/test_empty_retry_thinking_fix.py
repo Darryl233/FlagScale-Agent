@@ -214,3 +214,25 @@ class TestNoFalsePositive:
         # 1 initial + 3 retries = 4 LLM calls
         assert harness.call_count["n"] == 4
         assert len(harness.user_nudges()) == 3
+        assert "brief answer" in harness.user_nudges()[-1]["content"]
+        assert "<previous_reasoning>" not in harness.user_nudges()[-1]["content"]
+        assert harness.history.messages[-1]["role"] != "assistant"
+        assert "Turn paused" in kernel.deps.display.warn.call_args.args[0]
+
+    def test_tool_execution_separates_empty_reply_streaks(self, harness):
+        empty = {"content": None, "tool_calls": []}
+        tool = {"content": None, "tool_calls": [
+            {"id": "call-1", "name": "plan_status", "arguments": {}},
+        ]}
+        done = {"content": "[TASK_COMPLETE]", "tool_calls": []}
+        kernel = harness.build([empty, empty, tool, empty, empty, done])
+        assert kernel.run_turn().stop_reason == "explicit_signal"
+        assert harness.call_count["n"] == 6
+
+    def test_empty_retry_budget_starts_fresh_on_new_turn(self, harness):
+        empty = {"content": None, "tool_calls": []}
+        done = {"content": "[TASK_COMPLETE]", "tool_calls": []}
+        kernel = harness.build([empty, done])
+        kernel._empty_output_retries = 3
+        assert kernel.run_turn().stop_reason == "explicit_signal"
+        assert harness.call_count["n"] == 2

@@ -35,6 +35,7 @@ class AnthropicProvider(LLMProvider):
         self._api_key = api_key
         self._base_url = base_url
         self._is_third_party = base_url and "anthropic.com" not in base_url
+        self._tool_result_boundary = None
         self._auth_mode = None  # Will be auto-detected on first call
         self._timeout = 120.0  # 2-minute timeout for API calls + summarizer
         self._client = self._build_client()
@@ -158,6 +159,15 @@ class AnthropicProvider(LLMProvider):
     def _build_kwargs(self, messages, tools, force_tool=False):
         system, chat_messages = self._split_system(messages)
         chat_messages = self._trim_old_images(chat_messages)
+        if self._tool_result_boundary:
+            # Reapply the repair at the same batch on subsequent requests. The
+            # transcript, tool results and original signed blocks stay intact.
+            for i in range(len(chat_messages) - 1, -1, -1):
+                msg = chat_messages[i]
+                if self._last_result_id(msg) == self._tool_result_boundary:
+                    marker = {"type": "text", "text": "[End of tool results.]"}
+                    chat_messages[i] = {**msg, "content": [*msg["content"], marker]}
+                    break
         kwargs = {"model": self._model, "max_tokens": self._max_tokens, "messages": chat_messages}
         if self._temperature is not None:
             # Route temperature via extra_body, NOT as a typed kwarg: anthropic
@@ -223,16 +233,44 @@ class AnthropicProvider(LLMProvider):
             chat_messages[-1] = last_copy
         return kwargs
 
+    @staticmethod
+    def _last_result_id(message):
+        blocks = message.get("content")
+        if (message.get("role") == "user" and isinstance(blocks, list) and blocks
+                and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)):
+            return blocks[-1].get("tool_use_id")
+        return None
+
+    def _start_request(self, messages, tools, force_tool, *, stream):
+        """Retry only before a response starts, never after a streamed tool call."""
+        kwargs = self._build_kwargs(messages, tools, force_tool=force_tool)
+        retried = False
+        while True:
+            try:
+                if stream:
+                    ctx = self._client.messages.stream(**kwargs)
+                    return ctx, ctx.__enter__()
+                return self._client.messages.create(**kwargs)
+            except anthropic.AuthenticationError:
+                if not (self._is_third_party and self._switch_auth_and_retry()):
+                    raise
+            except anthropic.BadRequestError as exc:
+                # Some Anthropic-compatible gateways lose the association with
+                # prior reasoning during a tool loop. A text block after the
+                # results closes that loop without inventing model reasoning.
+                error = str(exc)
+                batch = kwargs["messages"]
+                result_id = self._last_result_id(batch[-1]) if batch else None
+                if retried or not (self._is_third_party and result_id
+                        and "reasoning_content" in error and "must be passed back" in error):
+                    raise
+                retried = True
+                self._tool_result_boundary = result_id
+                kwargs = self._build_kwargs(messages, tools, force_tool=force_tool)
+
     def chat(self, messages: List[Dict[str, Any]], tools: List[dict],
              force_tool: bool = False) -> Dict[str, Any]:
-        kwargs = self._build_kwargs(messages, tools, force_tool=force_tool)
-        try:
-            response = self._client.messages.create(**kwargs)
-        except anthropic.AuthenticationError:
-            if self._is_third_party and self._switch_auth_and_retry():
-                response = self._client.messages.create(**kwargs)
-            else:
-                raise
+        response = self._start_request(messages, tools, force_tool, stream=False)
 
         content = None
         tool_calls = None
@@ -248,24 +286,7 @@ class AnthropicProvider(LLMProvider):
 
     def chat_stream(self, messages: List[Dict[str, Any]], tools: List[dict],
                     force_tool: bool = False) -> Iterator[Dict[str, Any]]:
-        kwargs = self._build_kwargs(messages, tools, force_tool=force_tool)
-        stream_ctx = None
-
-        try:
-            stream_ctx = self._client.messages.stream(**kwargs)
-            stream = stream_ctx.__enter__()
-        except anthropic.AuthenticationError:
-            if self._is_third_party and self._switch_auth_and_retry():
-                # Close old context before creating new one
-                if stream_ctx is not None:
-                    try:
-                        stream_ctx.__exit__(None, None, None)
-                    except Exception:
-                        pass
-                stream_ctx = self._client.messages.stream(**kwargs)
-                stream = stream_ctx.__enter__()
-            else:
-                raise
+        stream_ctx, stream = self._start_request(messages, tools, force_tool, stream=True)
 
         stream_error = None
         final_message = None

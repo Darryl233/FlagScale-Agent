@@ -24,10 +24,23 @@ from flagscale_agent.react.tools.base import Tool
 class ToolRegistry:
     """Registry for agent tools with unified result truncation."""
 
-    def __init__(self):
+    def __init__(self, *, disabled=()):
+        self._disabled = frozenset(disabled)
         self._tools: Dict[str, Tool] = {}
 
+    @property
+    def disabled(self):
+        return self._disabled
+
+    @property
+    def memory_disabled(self) -> bool:
+        """Explicit opt-out; a registry still being populated is not an opt-out."""
+        return {"memory_list", "memory_read", "memory_write"} <= self._disabled
+
     def register(self, tool: Tool):
+        # Apply the same policy when a resumed session rebinds its tools.
+        if tool.name in self._disabled:
+            return
         self._tools[tool.name] = tool
 
     def get(self, name: str) -> Tool:

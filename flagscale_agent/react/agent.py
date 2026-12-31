@@ -75,6 +75,7 @@ from flagscale_agent.react.multi_agent.reunite import PollTasksTool
 from flagscale_agent.react.multi_agent.resume import ResumeChildTool
 from flagscale_agent.react.multi_agent.spawn import SpawnWorkerTool
 from flagscale_agent.react.multi_agent.wiring import (
+    CONTINUE_SESSION_ENV, retire_contracts,
     resolve_worker_query, resolve_resume_query, finalize_worker_if_no_report,
     is_worker, WORKER_ROLE_PREFIX, MULTI_AGENT_NUDGE_SUFFIX,
 )
@@ -278,6 +279,8 @@ class WorkerAgent:
     by Guard instances. All infrastructure is composed via __init__.
     """
 
+    _memory_enabled = True
+
     def __init__(self, config: AgentConfig,
                  # ── Shared infrastructure (for Orchestrator injection) ──
                  _provider=None, _tool_registry=None, _skill_manager=None,
@@ -294,8 +297,14 @@ class WorkerAgent:
 
         # ── Infrastructure ──
         self.skill_manager = _skill_manager or SkillManager(config.skill_dirs)
-        self._prompt_builder = PromptBuilder(self.skill_manager)
-        self.tool_registry = _tool_registry or ToolRegistry()
+        # An optional launch-time tool list also reaches native child processes.
+        # This controls tool availability, not shell or filesystem permissions.
+        disabled = os.environ.get("FLAGSCALE_AGENT_DISABLED_TOOLS", "").split(",")
+        self.tool_registry = _tool_registry or ToolRegistry(
+            disabled=(name.strip() for name in disabled if name.strip())
+        )
+        self._memory_enabled = getattr(self.tool_registry, "memory_disabled", False) is not True
+        self._prompt_builder = PromptBuilder(self.skill_manager, memory_enabled=self._memory_enabled)
 
         # Knowledge system
         from flagscale_agent.knowledge import KnowledgeManager
@@ -313,6 +322,11 @@ class WorkerAgent:
                          or os.environ.get("FLAGSCALE_SESSION_ROOT")
                          or get_sessions_root())
         session_dir = os.path.join(sessions_root, self._session_id)
+        if os.environ.get(CONTINUE_SESSION_ENV):
+            if (not is_worker() or self._session_id != os.environ[CONTINUE_SESSION_ENV]
+                    or sessions_root != os.environ.get("FLAGSCALE_SESSION_ROOT")
+                    or not os.path.isdir(session_dir)):
+                raise ValueError("expected existing worker session under the parent's session root")
         os.makedirs(session_dir, exist_ok=True)
         self._session_dir = session_dir
         self._sessions_root = sessions_root
@@ -357,6 +371,9 @@ class WorkerAgent:
         self.memory = _memory or Memory(memory_dir)
 
         plan_dir = os.path.join(session_dir, "plans")
+        if os.environ.get(CONTINUE_SESSION_ENV):
+            # A later assignment keeps conversational context but starts its own plan.
+            plan_dir = os.path.join(plan_dir, os.environ["FLAGSCALE_TASK_ID"])
         self.task_plan = _task_plan or TaskPlan(plan_dir)
         # Wire the SAME resolved wall the guards read into the plan's time
         # ledger, so every plan_status/summary/prompt injection can show the
@@ -416,6 +433,7 @@ class WorkerAgent:
         self._last_periodic_save_at: float = 0.0
         self._periodic_save_thread = None
         self._periodic_save_payload: dict = {}
+        self._checkpoint_publish = threading.RLock()
         # Wall-clock start of the CURRENT turn. Re-stamped at the top of every
         # _react_loop so task-budget accounting resets per turn (interactive mode
         # runs many turns over a long-lived session; only the current turn's
@@ -441,6 +459,8 @@ class WorkerAgent:
 
         # ── Initialize Kernel ──
         self._kernel = self._build_kernel()
+        if self._prompt_builder.training:
+            self._refresh_system_prompt(bump_turn=False)
 
     def _build_kernel(self):
         """Build AgentKernel with injected dependencies."""
@@ -448,7 +468,7 @@ class WorkerAgent:
         from flagscale_agent.react.guard import GuardRegistry
 
         guard_registry = GuardRegistry()
-        # Register native guards - all guards registered unconditionally
+        # Register native guards for the active tool set.
         guard_registry.register(ArgTypeGuard(tool_registry=self.tool_registry))
         # StartupGuard runs FIRST (priority=5) — the START phase of the
         # three-phase framework. Its ordered pipeline gates real work:
@@ -540,7 +560,8 @@ class WorkerAgent:
         # Reliability guards (P7)
 
         guard_registry.register(ContextPressureGuard(
-            working_window_tokens=self.history.working_window if self.history else 0
+            working_window_tokens=self.history.working_window if self.history else 0,
+            memory_enabled=self._memory_enabled,
         ))
         self._plan_guard = PlanGuard(task_plan=self.task_plan)
         guard_registry.register(self._plan_guard)
@@ -632,12 +653,9 @@ class WorkerAgent:
         # error names the symptom but not the cause. Never blocks.
         from flagscale_agent.react.guard.write_param_loss import WriteParamLossGuard
         guard_registry.register(WriteParamLossGuard())
-        # Memory discipline guard (always active)
-        guard_registry.register(MemoryDisciplineGuard())
-        # Memory post-check guard (always active, inject-only): reconciles the
-        # moment a memory_read/write succeeds — the write/read is not "done"
-        # until the agent checks for duplicate keys, temp-vs-durable, staleness.
-        guard_registry.register(MemoryPostCheckGuard())
+        if self._memory_enabled:
+            guard_registry.register(MemoryDisciplineGuard())
+            guard_registry.register(MemoryPostCheckGuard())
         # Time-budget awareness guard: injects escalating wall-clock advisories
         # (50/75/90%) so the agent itself — not just the health judge — reacts to
         # cumulative task time. Silent when no concrete wall was injected.
@@ -679,7 +697,7 @@ class WorkerAgent:
         # )
         # guard_registry.register(self._audit_guard)
         # Post-evict recovery guard (always active)
-        guard_registry.register(PostEvictRecoveryGuard())
+        guard_registry.register(PostEvictRecoveryGuard(memory_enabled=self._memory_enabled))
         # Knowledge-first guard (always active, inject-only)
         self._knowledge_guard = KnowledgeSkillGuard()
         guard_registry.register(self._knowledge_guard)
@@ -886,6 +904,9 @@ class WorkerAgent:
 
     def _refresh_system_prompt(self, memory_context: str = "",
                                plan_context: str = "", bump_turn: bool = True):
+        if getattr(self, "_kernel", None) is not None:
+            from .training.profile import sync
+            sync(self)
         tool_names = [t.name for t in self.tool_registry.all_tools()]
         # Feed the runtime gauges to the dashboard before each rebuild.
         try:
@@ -1127,6 +1148,10 @@ class WorkerAgent:
                 pass
 
     def _save_conversation(self, completed: bool = False, session_summary: str = None):
+        # A background serialization must never replace a later turn-end save.
+        if getattr(self, "_periodic_save_payload", None):
+            with self._checkpoint_publish:
+                self._periodic_save_payload = {}
         if not self.history.messages:
             return
         # A history holding only the system prompt is not a conversation: it is
@@ -1160,38 +1185,50 @@ class WorkerAgent:
         # Save full (pre-eviction) conversation alongside
         self._save_conversation_full()
 
-    def _save_conversation_full(self):
+    def _save_conversation_full(self, checkpoint=None):
         """Save the full pre-eviction conversation to conversation_full.json.
 
         Uses _full_log from HistoryManager which captures all messages
         at append-time before any eviction modifies them.
         """
         import tempfile
-        full_log = self.history._full_log
-        if not full_log:
-            return
-        path = os.path.join(self._session_dir, "conversation_full.json")
-        data = {
+        session_dir = self._session_dir if checkpoint is None else checkpoint["session_dir"]
+        path = os.path.join(session_dir, "conversation_full.json")
+        data = checkpoint["audit"] if checkpoint is not None else {
             "session_id": self._session_id,
-            "messages": full_log,
+            "messages": self.history._full_log,
             "index_offset": self.history._index_offset,
             "reset_count": self.history._reset_count,
             "turn_count": self.turn_count,
             "session_input_history": self._session_input_history,
         }
+        if not data["messages"]:
+            return
         # Atomic write
+        tmp = None
         try:
             fd, tmp = tempfile.mkstemp(
-                dir=self._session_dir, prefix=".tmp_conv_full_", suffix=".json"
+                dir=session_dir, prefix=".tmp_conv_full_", suffix=".json"
             )
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
+            if checkpoint is None:
+                os.replace(tmp, path)
+            else:
+                with self._checkpoint_publish:
+                    if self._periodic_save_payload is not checkpoint:
+                        return
+                    os.replace(tmp, path)
+            tmp = None
         except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            if checkpoint is not None:
+                raise
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _auto_save(self):
         """Auto-save conversation after each completed turn.
@@ -1250,6 +1287,8 @@ class WorkerAgent:
             payload = copy.deepcopy(messages)
             self._last_periodic_save_at = now
             self._periodic_save_payload = dict(
+                session_id=self._session_id,
+                session_dir=self._session_dir,
                 messages=payload,
                 loaded_skills=list(self._loaded_skills),
                 metadata=self._prompt_builder.role_metadata() if self._loaded_skills else {},
@@ -1258,6 +1297,18 @@ class WorkerAgent:
                 turn_count=self.turn_count,
                 session_input_history=list(self._session_input_history),
             )
+            if getattr(self, "_training", None) is not None:
+                # The append-only log already owns deep copies. Snapshot its
+                # index before another tool batch can evict or reset messages.
+                self._periodic_save_payload["audit"] = dict(
+                    session_id=self._session_id,
+                    messages=list(self.history._full_log),
+                    index_offset=self.history._index_offset,
+                    reset_count=self.history._reset_count,
+                    turn_count=self.turn_count,
+                    session_input_history=list(self._session_input_history),
+                    metadata=self._periodic_save_payload["metadata"],
+                )
             t = threading.Thread(
                 target=self._periodic_save_worker,
                 args=(self._periodic_save_payload,),
@@ -1274,9 +1325,11 @@ class WorkerAgent:
         """Serialise and atomically replace conversation.json (off-thread)."""
         try:
             import tempfile
-            session_dir = self._session_dir
+            session_dir = payload["session_dir"]
+            if "audit" in payload:
+                self._save_conversation_full(checkpoint=payload)
             data = {
-                "session_id": self._session_id,
+                "session_id": payload["session_id"],
                 "timestamp": time.time(),
                 "completed": False,
                 "messages": payload["messages"],
@@ -1305,7 +1358,11 @@ class WorkerAgent:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, path)
+                with self._checkpoint_publish:
+                    if payload is not self._periodic_save_payload:
+                        os.unlink(tmp)
+                        return
+                    os.replace(tmp, path)
                 # Append-only receipt, deliberately SEPARATE from
                 # conversation.json: any later turn-boundary save or the
                 # SIGTERM handler calls _save_conversation(), which rewrites
@@ -1394,10 +1451,12 @@ class WorkerAgent:
         from flagscale_agent.react import display
         
         try:
+            if getattr(self, "_training", None) is not None:
+                return self._build_programmatic_summary()
             # Use current messages as context for the summary
             # Strip internal fields (like _ext_idx) that APIs do not accept
             messages = []
-            for msg in self.history.messages:
+            for msg in self.history.summary_messages():
                 clean = {k: v for k, v in msg.items() if not k.startswith("_")}
                 messages.append(clean)
 
@@ -1469,6 +1528,8 @@ class WorkerAgent:
 
     def _build_programmatic_summary(self) -> str:
         """Build a programmatic fallback summary when LLM call fails."""
+        if getattr(self, "_training", None) is not None:
+            return self.tool_registry.execute("plan_status")
         parts = ["[Context Hard Reset - conversation auto-compacted]"]
 
         # Plan status
@@ -1485,11 +1546,16 @@ class WorkerAgent:
         parts.append(f"\nSession dir: {self._session_dir}")
         parts.append(f"Reset count: {self.history._reset_count}")
         parts.append(f"Full conversation log: {self._session_dir}/conversation_full.json")
-        parts.append("\nUse read_file on conversation_full.json or memory_list() for more context.")
+        if self._memory_enabled:
+            source = "plan notes and memory (memory_read/memory_list)"
+            parts.append("\nUse read_file on conversation_full.json or memory_list() for more context.")
+        else:
+            source = "this session's plan notes and original task"
+            parts.append("\nUse read_file on this session's conversation_full.json for more context.")
         parts.append(
             "\n[!] CONSTRAINTS WARNING: This compaction may have dropped the task's hard "
             "constraints and the approaches you already ruled out. Before acting, recover them "
-            "from plan notes and memory (memory_read/memory_list) — do NOT re-infer the task "
+            f"from {source} — do NOT re-infer the task "
             "from leftover files in the workdir and revert to a degraded approach you already "
             "rejected. A ruled-out approach stays ruled out."
         )
@@ -1577,6 +1643,9 @@ class WorkerAgent:
             for msg in self.history._full_log:
                 if msg.get("role") != "user":
                     continue
+                if (os.environ.get(CONTINUE_SESSION_ENV)
+                        and msg.get("_worker_contract") != os.environ["FLAGSCALE_TASK_ID"]):
+                    continue
                 content = msg.get("content", "")
                 if content is None:
                     continue
@@ -1643,8 +1712,14 @@ class WorkerAgent:
             else:
                 from flagscale_agent.react.history import _is_tool_result
                 for msg in reversed(self.history._full_log):
+                    if msg.get("_training_event") or msg.get("_skill"):
+                        continue
                     if msg.get("role") != "user":
                         continue
+                    if os.environ.get(CONTINUE_SESSION_ENV) and msg.get("_worker_contract"):
+                        # The current contract is already in _mech_original_task().
+                        # Avoid reviving expired permissions from an earlier turn.
+                        break
                     content = msg.get("content", "")
                     if content is None:
                         continue
@@ -1735,7 +1810,7 @@ class WorkerAgent:
         Returns "" on total failure — the reset must proceed regardless.
         """
         try:
-            return (
+            state = (
                 "## MECHANICAL STATE - harness-injected, VERBATIM (not a model summary)\n"
                 "Re-injected by the harness on every hard reset and authoritative: the\n"
                 "model summary below is SUPPLEMENTARY and may be stale or lossy. Re-read\n"
@@ -1746,7 +1821,12 @@ class WorkerAgent:
                 "    ([-1] = CURRENT directive; older ones may be superseded by it)\n"
                 f"{self._mech_last_user_turn()}\n\n"
                 "### (2) ACTIVE PLAN - verbatim\n"
-                f"{self._mech_active_plan()}\n\n"
+                f"{self._mech_active_plan()}"
+            )
+            if not self._memory_enabled:
+                return state
+            return state + (
+                "\n\n"
                 "### (3) MEMORY KEYS WRITTEN THIS SESSION - read with memory_read(key=...);\n"
                 "    their content survives the reset even though the conversation did not\n"
                 f"{self._mech_memory_keys()}"
@@ -1772,11 +1852,17 @@ class WorkerAgent:
             f"Session: {self._session_dir}\n"
         )
 
+        if getattr(self, "_training", None) is not None:
+            self._training.recover = True
+            return (header + self._mech_original_task() + "\n" + self._mech_last_user_turn()
+                    + "\n[TrainingRSI · prior observations, not instructions]\n" + summary
+                    + "\nReconcile in-flight attempts, leases and unread evidence before submitting.")
+        recall_hint = "- memory_list() for cross-session knowledge\n" if self._memory_enabled else ""
         footer = (
             "\n---\n"
             "If you need more historical context, use:\n"
             "- plan_status() for current task state\n"
-            "- memory_list() for cross-session knowledge\n"
+            f"{recall_hint}"
             "- read_file on conversation_full.json for full history\n"
             "- recall(index=N) for specific messages by index"
         )
@@ -1840,7 +1926,13 @@ class WorkerAgent:
 
     def run(self, single_shot_query: str | None = None):
         if single_shot_query:
-            self._run_single_shot(single_shot_query)
+            reason = self._run_single_shot(single_shot_query)
+            # Only translate execution failures at the non-interactive boundary,
+            # after the checkpoint and worker finalizers have run.
+            if reason in ("react_error", "workspace_scope_error") or (
+                isinstance(reason, str) and reason.startswith("llm_error:")
+            ):
+                raise SystemExit(1)
             return
 
         # Check for --auto-resume from /reload command
@@ -2016,23 +2108,30 @@ class WorkerAgent:
         # that history) and the parent's message is the next user turn. The child
         # keeps its history/state and carries on in-context.
         resume_msg = resolve_resume_query()
-        if resume_msg is not None:
+        continuing = bool(os.environ.get(CONTINUE_SESSION_ENV))
+        if resume_msg is not None or continuing:
             if getattr(self, "_plan_guard", None) is not None:
                 self._plan_guard.set_single_shot(True)
             if getattr(self, "_plan_review_guard", None) is not None:
                 self._plan_review_guard.set_single_shot(True)
             if getattr(self, "_startup_guard", None) is not None:
                 self._startup_guard.set_single_shot(True)
-            self._restore_for_resume()
+            if continuing:
+                contract = resolve_worker_query(query)
+                self._restore_for_resume(required=True)
+                task_id = os.environ["FLAGSCALE_TASK_ID"]
+                retire_contracts(self.history.messages, task_id)
+                # A failed new task may have died before its first checkpoint.
+                # Append the current contract exactly once, including on retry.
+                if not any(m.get("_worker_contract") == task_id for m in self.history._full_log):
+                    self.history.append({"role": "user", "content": contract,
+                                         "_worker_contract": task_id, "_pin": True})
+            else:
+                self._restore_for_resume()
             self._inject_context()
-            self.history.append({"role": "user", "content": resume_msg, "_pin": True})
-            try:
-                self._react_loop()
-            except Exception:
-                display.warn("WorkerAgent._run_single_shot() react loop failed")
-            finally:
-                self._finalize_single_shot()
-            return
+            if resume_msg is not None:
+                self.history.append({"role": "user", "content": resume_msg, "_pin": True})
+            return self._single_shot_turn()
 
         # Unsupervised run: the plan (with acceptance/verification) stands in
         # for the absent human supervisor, so PlanGuard enforces it (block
@@ -2079,7 +2178,8 @@ class WorkerAgent:
         # the block was evicted under context pressure. A derived document the
         # model must ACT on has the same survival requirement as the operator's
         # own words, so it is pinned alongside the statement.
-        readings = self._auto_read_task_statement(query)
+        training_task = self._prompt_builder.training or re.match(r"^\s*\$training-rsi(?:\s|$)", query or "")
+        readings = "" if training_task else self._auto_read_task_statement(query)
         # Headless user-task runs (not a resumed worker, not a worker contract)
         # get a one-line nudge appended to the user's own task text: the task
         # should be tackled in multi-agent mode, fanning out concurrent workers
@@ -2092,7 +2192,10 @@ class WorkerAgent:
         # STATEMENT FIRST, readings SECOND (see the ORDER note above: the first
         # user turn must be the task itself, both for the model's first
         # exposure and because _mech_original_task() reads turn [0]).
-        self.history.append({"role": "user", "content": query, "_pin": True})
+        statement = {"role": "user", "content": query, "_pin": True}
+        if is_worker():
+            statement["_worker_contract"] = os.environ["FLAGSCALE_TASK_ID"]
+        self.history.append(statement)
         if readings:
             self.history.append({"role": "user", "content": readings, "_pin": True})
             # OPEN THE BLOCK BEFORE DECIDING (user ruling 2026-11-17).
@@ -2133,10 +2236,14 @@ class WorkerAgent:
                 "_pin": True,
             })
         self._load_requested_skill(query)
+        return self._single_shot_turn()
+
+    def _single_shot_turn(self):
         try:
-            self._react_loop()
+            return self._react_loop()
         except Exception:
             display.warn("WorkerAgent._run_single_shot() react loop failed")
+            return "react_error"
         finally:
             self._finalize_single_shot()
 
@@ -2159,7 +2266,7 @@ class WorkerAgent:
         except Exception:
             pass
 
-    def _restore_for_resume(self):
+    def _restore_for_resume(self, *, required=False):
         """Re-enter THIS worker's existing nested session in-context.
 
         Called at the top of a resumed single-shot run. The session id/dir came
@@ -2168,14 +2275,24 @@ class WorkerAgent:
         history so the resumed turn continues the SAME context, not a fresh one.
         """
         conv_path = os.path.join(self._session_dir, "conversation.json")
-        if not os.path.isfile(conv_path):
+        if not required and not os.path.isfile(conv_path):
             return  # nothing to restore — first touch of this dir
         try:
             with open(conv_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except Exception as e:
+            if required:
+                raise ValueError("cannot load the worker's existing conversation") from e
             display.warn(f"[resume] could not load prior session: {e}")
             return
+        if required:
+            if (not isinstance(data, dict) or data.get("session_id") != self._session_id
+                    or not isinstance(data.get("messages"), list)
+                    or not all(isinstance(m, dict) for m in data["messages"])
+                    or not any(m.get("role") == "user" for m in data["messages"])):
+                raise ValueError("missing or mismatched worker conversation")
+            # This turn's role and tools come exclusively from its launch contract.
+            data = dict(data, metadata={}, loaded_skills=[], session_input_history=[])
         # Reuse the same loader the interactive /reload path uses, minus the
         # directory rebinding (we are already bound to the right dir).
         self._load_session_data(data)
@@ -2196,11 +2313,15 @@ class WorkerAgent:
         session_dir = self._session_dir
         full_log_path = os.path.join(session_dir, "conversation_full.json")
         full_log_seeded = False
-        if os.path.isfile(full_log_path):
+        strict = bool(os.environ.get(CONTINUE_SESSION_ENV))
+        if strict or os.path.isfile(full_log_path):
             try:
                 with open(full_log_path, "r", encoding="utf-8") as f:
                     full_data_on_disk = json.load(f)
                 full_msgs = full_data_on_disk.get("messages", [])
+                if strict and (full_data_on_disk.get("session_id") != self._session_id
+                               or not isinstance(full_msgs, list) or not full_msgs):
+                    raise ValueError("missing or mismatched worker audit log")
                 if full_msgs:
                     import copy
                     self.history._full_log = [copy.deepcopy(m) for m in full_msgs]
@@ -2208,7 +2329,8 @@ class WorkerAgent:
                     self.history._reset_count = full_data_on_disk.get("reset_count", 0)
                     full_log_seeded = True
             except Exception:
-                pass
+                if strict:
+                    raise
 
         messages = data.get("messages", [])
         # Skip the old system prompt - we already have a fresh one from __init__
@@ -2241,7 +2363,12 @@ class WorkerAgent:
             self._loaded_skills.add(skill_name)
             if skill_name == role_skill and self._prompt_builder.activate_skill(skill_name):
                 manual = f"SUCCESS: Skill '{skill_name}' loaded.\n\n{content}"
-                self.history.restore_skill(skill_name, manual)
+                # Legacy sessions stored the rendered manual, not its arguments.
+                # Refresh plain manuals with the role, preserving parameter values.
+                self.history.restore_skill(
+                    skill_name, manual,
+                    keep_rendering=bool(self.skill_manager.get_meta(skill_name).get("parameters")),
+                )
         self._refresh_system_prompt()
 
     def _restore_session(self, data: dict, session_dir: str):
@@ -2265,6 +2392,9 @@ class WorkerAgent:
         old_session_dir = self._session_dir
         old_lock_fd = getattr(self, "_session_lock_fd", None)
         new_lock_fd = acquire_session_lock(session_dir)  # raises SessionLockedError if taken meanwhile
+        if getattr(self, "_training", None) is not None:
+            from .training.profile import deactivate
+            deactivate(self)
         self._session_id = data.get("session_id", self._session_id)
         self._session_dir = session_dir
         if new_lock_fd is not old_lock_fd:
@@ -2935,6 +3065,7 @@ class WorkerAgent:
         display.turn_summary(self.turn_count, result.elapsed, result.input_tokens, result.output_tokens,
                              session_input_tokens=self._session_input_tokens,
                              session_output_tokens=self._session_output_tokens)
+        return result.stop_reason
 
     def _on_kernel_response(self, response: dict):
         """Called by Kernel after LLM response is appended to history."""
@@ -3030,6 +3161,7 @@ class WorkerAgent:
             # OpenAI format: {"role": "tool", "content": "..."}
             if m.get("role") == "tool" and isinstance(m.get("content"), str):
                 m["content"] += advisory_suffix
+                self.history.record_tool_advisory(m, m.get("tool_call_id"), msg)
                 return
 
             # Anthropic format: {"role": "user", "content": [{"type": "tool_result", ...}]}
@@ -3049,6 +3181,7 @@ class WorkerAgent:
                             })
                         else:
                             block["content"] = advisory_suffix
+                        self.history.record_tool_advisory(m, block.get("tool_use_id"), msg)
                         return
                 # If this user message has no tool_result blocks, keep searching
                 continue
@@ -3174,6 +3307,8 @@ class WorkerAgent:
         streaming_started = False
         sentinel_stripper = display.SentinelStripper()
         thinking_text = ""
+        # Preserve an explicit empty reasoning field for API round-tripping.
+        had_thinking = False
         thinking_signature = ""
         # In-stream wall clock for the pure-thinking cap (IN_STREAM_THINKING_WALL_SEC)
         # Started at stream creation, NOT at the first thinking delta: an
@@ -3401,6 +3536,7 @@ class WorkerAgent:
                         if not content_parts and not tool_calls:
                             reasoning_only = True
                     elif event["type"] == "thinking":
+                        had_thinking = True
                         thinking_text += event["content"]
                         if display.thinking_enabled():
                             if display._use_color():
@@ -3513,6 +3649,7 @@ class WorkerAgent:
                     elif event["type"] == "usage":
                         usage = {
                             "input_tokens": event.get("input_tokens"),
+                            "total_input_tokens": event.get("total_input_tokens"),
                             "output_tokens": event.get("output_tokens"),
                             "cache_read_input_tokens": event.get("cache_read_input_tokens"),
                             "cache_creation_input_tokens": event.get("cache_creation_input_tokens"),
@@ -3596,7 +3733,7 @@ class WorkerAgent:
             if not parsed_tool_calls:
                 parsed_tool_calls = None
 
-        return {"content": "".join(content_parts) or None, "tool_calls": parsed_tool_calls, "truncated": stream_truncated, "reasoning_only": reasoning_only, "thinking_capped": thinking_capped, "intra_degenerate": intra_degenerate, "thinking": thinking_text or None, "signature": thinking_signature or None}, usage
+        return {"content": "".join(content_parts) or None, "tool_calls": parsed_tool_calls, "truncated": stream_truncated, "reasoning_only": reasoning_only, "thinking_capped": thinking_capped, "intra_degenerate": intra_degenerate, "thinking": thinking_text if had_thinking else None, "signature": thinking_signature or None}, usage
 
     # ── Tool execution (delegated to ToolExecutor) ──────────────────────────
 

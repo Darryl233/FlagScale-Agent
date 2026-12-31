@@ -1,5 +1,6 @@
 """Run local Worker-like writers with isolated scripts and an explicit shared file."""
 
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +24,98 @@ def store(tool, tmp_path):
     return invoke
 
 
+def test_index_follows_original_versions_without_exposing_record_data(store, tool):
+    def add(write_id, *items):
+        return store("append", "--write-id", write_id, "--author", "agent", body=items)
+
+    add("v1", row("point", "x", observed="raw data"))
+    add("v2", row("point", "x", expected=1, observed="new data"),
+        row("run", "y", links={"source": ["point/x@1"]}))
+    index = store("history", "--index-only")
+    assert index["revision"] == 2
+    assert [r["ref"] for r in index["records"]] == ["point/x@1", "point/x@2", "run/y@1"]
+    assert all(set(r) == {"kind", "ref", "revision", "links"} for r in index["records"])
+    found = json.loads(tool("links", "run/y@1", "outgoing", stdin=json.dumps(index)))
+    assert found["records"] == [index["records"][0]]
+    assert store("snapshot", "--index-only", "--at", "1")["records"] == found["records"]
+    assert store("snapshot", "--index-only", "--kind", "point")["records"] == [index["records"][1]]
+    assert store("snapshot", "--at", "1")["records"][0]["data"] == {"observed": "raw data"}
+
+
+def test_history_after_last_review_includes_other_writers_and_complete_batches(store):
+    def put(author, write_id, *items):
+        return store("append", "--write-id", write_id, "--author", author, body=items)
+
+    put("owner", "start", row("run", "R"))
+    seen = store("snapshot")["revision"]
+    put("observer", "event", row("note", "N"), row("note", "M"))
+    put("worker", "return", row("run", "R", expected=1))
+    events = store("history", "--after", seen, "--index-only")
+    assert [r["ref"] for r in events["records"]] == ["note/N@1", "note/M@1", "run/R@2"]
+    assert events["revision"] == 3
+    put("observer", "amend", row("note", "N", expected=1))
+    assert store("history", "--after", seen, "--at", 3, "--index-only") == events
+    delta = store("history", "--after", 3)
+    assert [r["ref"] for r in delta["records"]] == ["note/N@2"]
+    assert store("history", "--after", 4) == dict(task="test-run", revision=4, records=[])
+    assert store("history", "--after", 0) == store("history")
+    versions = store("history", "--kind", "run", "--id", "R")["records"]
+    assert store("history", "--ref", "run/R@1")["records"] == versions[:1]
+    assert store("history", "--ref", "run/R@1", "--after", 1)["records"] == []
+    assert store("history", "--ref", "run/R@2", "--at", 2)["records"] == []
+    assert store("history", "--ref", "run/R@2", "--index-only")["records"] == events["records"][-1:]
+    assert store("history", "--ref", "run/R@3")["records"] == []
+    store("snapshot", "--ref", "run/R@1", code=2)
+    for args in [("-1",), ("5",), ("3", "--at", "2")]:
+        store("history", "--after", *args, code=2)
+    store("snapshot", "--after", 0, code=2)
+
+
+def test_attach_json_preserves_exact_source_and_retry_identity(store, tmp_path):
+    result = tmp_path / "result with spaces.json"
+    raw = b'{"exits":[1,1],"elapsed":70.57,"missing":null}\n'
+    result.write_bytes(raw)
+    detail = tmp_path / "detail.json"
+    detail.write_text('[false, "零"]', encoding="utf-8")
+    args = [
+        "append", "--write-id", "capture", "--author", "worker",
+        "--attach-json", "observed", result, "--attach-json", "extra", detail,
+    ]
+    record = row("run", "trial", note="failed")
+    original = store(*args, body=record)
+    assert store(*args, body=record) == original
+    result.write_bytes(raw + b" ")
+    store(*args, body=record, code=2)
+    result.unlink()
+    snap = store("snapshot")
+    assert snap["revision"] == 1
+    data = snap["records"][0]["data"]
+    assert data["note"] == "failed"
+    assert data["observed"] == {
+        "path": str(result),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "value": json.loads(raw),
+    }
+    assert data["extra"]["value"] == [False, "零"]
+
+
+def test_attach_json_rejects_ambiguous_sources_atomically(store, tmp_path):
+    path = tmp_path / "input.json"
+    args = ["append", "--write-id", "w", "--author", "a", "--attach-json", "src", path]
+    record = row("run", "trial")
+    for text in ('{"outer":{"x":1,"x":2}}', 'NaN', '{'):
+        path.write_text(text)
+        store(*args, body=record, code=2)
+    path.write_text("{}")
+    store(*args, body=[record], code=2)
+    store(*args, body=row("run", "trial", src=None), code=2)
+    store(*args, "--attach-json", "src", path, body=record, code=2)
+    link = tmp_path / "linked.json"
+    link.symlink_to(path)
+    store(*args, "--attach-json", "other", link, body=record, code=2)
+    assert store("snapshot")["revision"] == 0
+
+
 def test_three_workers_version_chain_and_cross_start_queries(tool, store):
     def put(author, key, *items):
         return store("append", "--write-id", key, "--author", author, body=items)
@@ -30,12 +123,12 @@ def test_three_workers_version_chain_and_cross_start_queries(tool, store):
     put("main", "first", row("plan", "A", layout="one"), row("plan", "B", layout="two"))
     put("experiment", "capture", row("run", "trace", {"start": ["plan/A@1"]}, files=["rank7.json"]))
     put(
-        "attribution",
+        "researcher-local",
         "finding",
         row("point", "X", {"evidence": ["run/trace@1"]}, hypothesis="late send"),
     )
     put(
-        "design",
+        "researcher-joint",
         "variants",
         row(
             "plan",
@@ -53,7 +146,7 @@ def test_three_workers_version_chain_and_cross_start_queries(tool, store):
         row("run", "r1", {"plan": ["plan/C@1"], "estimate": ["prediction/C@1"]}, step_ms=26),
     )
     put(
-        "design",
+        "researcher-joint",
         "new-evidence",
         row(
             "prediction", "C", {"plan": ["plan/C@1"], "basis": ["run/r1@1"]}, expected=1, step_ms=25

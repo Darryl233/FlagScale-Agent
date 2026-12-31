@@ -55,7 +55,7 @@ from flagscale_agent.react.tools.base import Tool
 from .contract import ContractError, compute_id
 from .ledger import TaskLedger
 from .reunite import check_result
-from .spawn import MAX_CONCURRENT, SUBAGENTS_DIRNAME, SpawnWorkerTool
+from .spawn import MAX_CONCURRENT, SpawnWorkerTool
 
 # How often the dispatch loop re-checks task state (seconds).
 POLL_INTERVAL_S = 1.0
@@ -314,13 +314,9 @@ def _load_jobs(tasks_dir: str) -> Dict[str, Any]:
 
 def _worker_log_ptr(spawn: Optional[SpawnWorkerTool],
                     ledger: TaskLedger, tid: str) -> str:
-    """The log pointer for `tid`, derived the same way the spawn itself did.
-
-    When the parent bound a session dir the log lives in the worker's NESTED
-    SESSION dir (<parent_session>/subagents/<tid>/worker.log); without one, the
-    ledger task dir (legacy fallback). Keeps the parent-side pointer consistent
-    with the file spawn.py actually opens.
-    """
+    """Use the actual session log, including when several tasks share it."""
+    if spawn is not None and hasattr(spawn, "recorded_worker_log_path"):
+        return str(spawn.recorded_worker_log_path(tid))
     if spawn is not None and hasattr(spawn, "worker_log_path"):
         return str(spawn.worker_log_path(tid))
     return str(ledger.task_dir(tid) / "worker.log")
@@ -428,10 +424,8 @@ def _live_records(job: Dict[str, Any],
     """
     settled_extra = {"DEADLINE_MISSED", "TERMINATED"}
     recs: List[PointerRecord] = []
-    # Cross-session reconcile: the poll may run in a process that never held
-    # the spawn. The log pointer is derived from the session_dir the JOB
-    # recorded at dispatch time (same rule spawn.worker_log_path applies).
-    sdir = job.get("session_dir") or ""
+    # Polling can run in a new process. Legacy jobs may lack a recorded log.
+    spawn = SpawnWorkerTool(ledger=ledger, session_dir=job.get("session_dir"))
     for tid in job.get("task_ids", []) or []:
         trec = ledger.get(tid)
         if trec is None:
@@ -442,14 +436,10 @@ def _live_records(job: Dict[str, Any],
                                  *settled_extra)
         if pending:
             continue  # not yet settleable — omit from the partial view
-        if sdir:
-            log_ptr = str(Path(sdir) / SUBAGENTS_DIRNAME / tid / "worker.log")
-        else:
-            log_ptr = str(ledger.task_dir(tid) / "worker.log")
         recs.append(PointerRecord(
             task_id=tid, status=status, passed=passed,
             output_ptr=trec.output_ptr,
-            log_path=log_ptr,
+            log_path=_worker_log_ptr(spawn, ledger, tid),
             note=_clip("partial (background still running)"),
         ))
     return recs, [r.task_id for r in recs]

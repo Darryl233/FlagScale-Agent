@@ -1018,3 +1018,31 @@ class TestNoUnnecessaryTruncation:
         assert "[:50]" not in source
         assert "[:60]" not in source
         assert "[:120]" not in source
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_evicted_tool_pair_has_no_synthetic_assistant_on_wire(reverse):
+    from flagscale_agent.react.history import HistoryManager
+
+    history = HistoryManager()
+    history.append({"role": "system", "content": "system"})
+    history.append({"role": "user", "content": "task", "_pin": True})
+    for i in range(4):
+        history.append({"role": "assistant", "content": [
+            {"type":"thinking", "signature":f"sig{i}", "thinking":f"trace-{i}"},
+            {"type":"tool_use","id":str(i),"name":"shell","input":{"command":"pwd"}},
+        ]})
+        history.append({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":str(i),"content":"ok"},
+        ]})
+    assert history.evict_message(4 if reverse else 3)
+    original = history._messages[2]
+    assert original["_evicted"] and original["role"] == "assistant"
+    history.append({"role": "user", "content":"continue"})
+    rendered = history.get_messages()
+    assert "index=3" in str(rendered)
+    assert "trace-0" not in str(rendered)
+    assert [m["content"][0]["signature"] for m in rendered if m["role"] == "assistant"] == [
+        "sig1", "sig2", "sig3"
+    ]
+    assert history._messages[2] == original

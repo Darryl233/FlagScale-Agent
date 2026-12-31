@@ -14,6 +14,7 @@ Popen call site. The behavioral tests document the observable contract.
 
 import os
 import pty
+import shlex
 import subprocess
 import sys
 from unittest import mock
@@ -53,10 +54,12 @@ def test_child_fd0_is_null_under_a_real_tty():
     assertion below would see a ``/dev/pts/`` path.
     """
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Compare the actual device identity. macOS has no /proc/self/fd.
+    probe = "import os;print(os.devnull if os.path.samestat(os.fstat(0),os.stat(os.devnull)) else 'other')"
+    command = shlex.join([sys.executable, "-c", probe])
     code = (
         "from flagscale_agent.react.tools.shell import ShellTool;"
-        "print('FD0=' + ShellTool()"
-        ".execute(command='readlink /proc/self/fd/0').strip())"
+        f"print('FD0=' + ShellTool().execute(command={command!r}).strip())"
     )
     master, slave = pty.openpty()
     try:

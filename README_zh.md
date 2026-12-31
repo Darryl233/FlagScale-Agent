@@ -477,7 +477,7 @@ metadata:
 
 使用 `spawn_worker` 或 `dispatch_many` 时，在各自的 `constraints.role` 填写 `author` 或 `editor`。框架将角色解析为完整的 `skill_role` 并写入任务合同。Worker 加载公共提示和自己的角色提示。缺少角色或角色冲突时，派发会返回错误。原生审核角色和已指定完整角色的合同仍可使用。
 
-分布式训练优化的启动方式与角色分工见 [TrainingRSI 简介](flagscale_agent/skills/training-rsi/README.md)。
+容器内安装、离线自检和启动步骤见 [TrainingRSI 容器部署](docs/training-rsi-container.md)。分布式训练优化的启动方式与角色分工见 [TrainingRSI 简介](flagscale_agent/skills/training-rsi/README.md)。
 
 ### 配置文件选项
 

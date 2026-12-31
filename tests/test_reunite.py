@@ -377,7 +377,17 @@ class TestPollTasksTool:
         )
         out = PollTasksTool(ledger=led).execute(action="check", task_id=c.id)
         assert "PASSED" in out
+        assert "resume_child" not in out
         assert led.get(c.id).status == DONE
+
+    def test_rejected_check_explains_what_resume_preserves(self, led, tmp_path):
+        c, _ = _make_reported(led, tmp_path, [{"check": "exit 1"}])
+        tool = PollTasksTool(ledger=led)
+        for _ in range(2):
+            out = tool.execute(action="check", task_id=c.id)
+            assert "status=REJECTED" in out
+            assert "resume_child" in out and "acceptance checks" in out
+            assert led.get(c.id).status == REJECTED
 
     def test_check_action_pending(self, led, tmp_path):
         work = tmp_path / "work"

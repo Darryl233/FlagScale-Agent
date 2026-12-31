@@ -159,7 +159,7 @@ def _tail(text: str, n: int = STDOUT_TAIL_CHARS) -> str:
 
 
 def _run_one_check(item: Dict[str, Any], default_cwd: str,
-                   timeout_s: int) -> CheckEvidence:
+                   timeout_s: int, *, training: bool = False) -> CheckEvidence:
     """Run one acceptance predicate as a subprocess; NEVER trust any self-report.
 
     `check_command` runs the command with the shell, exit 0 == pass. Any other
@@ -185,8 +185,12 @@ def _run_one_check(item: Dict[str, Any], default_cwd: str,
         )
 
     try:
+        env = None
+        if training:
+            from ..training.observer import shell_environment
+            env = shell_environment(os.environ)
         proc = subprocess.run(
-            cmd, shell=True, cwd=cwd,
+            cmd, shell=True, cwd=cwd, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             timeout=timeout_s,
         )
@@ -246,11 +250,16 @@ def check_result(ledger: TaskLedger, task_id: str,
         self_report = ledger.read_result(task_id)
         claim = _extract_claim(self_report)
         passed = (rec.status == DONE)
+        note = f"already terminal: {rec.status}"
+        if rec.status == REJECTED and rec.history:
+            last = rec.history[-1]
+            if last.get("status") == REJECTED and last.get("note"):
+                note += " — " + _tail(last["note"], 500)
         return Verdict(
             task_id=task_id, status=rec.status, passed=passed,
             pending=False, checks=[], self_report=self_report, claim=claim,
             claim_divergence=_claim_diverges(claim, passed),
-            note=f"already terminal: {rec.status}",
+            note=note,
         )
 
     # Settled without a report: DEADLINE_MISSED / TERMINATED. The worker is
@@ -279,7 +288,9 @@ def check_result(ledger: TaskLedger, task_id: str,
     acceptance = list(c.acceptance or []) if c else []
     cwd = default_cwd or os.getcwd()
     checks: List[CheckEvidence] = [
-        _run_one_check(a, cwd, timeout_s) for a in acceptance
+        _run_one_check(a, cwd, timeout_s, training=bool(
+            c and str(c.constraints.get("skill_role", "")).startswith("training-rsi/")))
+        for a in acceptance
     ]
     all_pass = bool(checks) and all(ck.passed for ck in checks)
     self_report = ledger.read_result(task_id)
@@ -294,12 +305,17 @@ def check_result(ledger: TaskLedger, task_id: str,
             status = ledger.get(task_id).status
         note = f"all {len(checks)} acceptance checks passed"
     else:
-        failed = [ck for ck in checks if not ck.passed]
+        failed = [(i, ck) for i, ck in enumerate(checks, 1) if not ck.passed]
         bits = []
-        for ck in failed[:3]:
+        for i, ck in failed[:3]:
             why = "TIMEOUT" if ck.timed_out else f"exit={ck.exit_code}"
-            tail = (ck.stdout_tail or "").strip().replace("\n", " ")
-            bits.append(f"[{why}] {ck.check}  ::  {tail[:300]}")
+            # Pointer summaries keep only the beginning of the note. Put the
+            # final diagnostic first; the actual predicate remains in checks.
+            lines = (ck.stdout_tail or "").strip().splitlines()
+            diagnostic = lines[-1].strip() if lines else "(no output)"
+            if len(diagnostic) > 100:
+                diagnostic = diagnostic[:50] + "…" + diagnostic[-49:]
+            bits.append(f"[{why}] check #{i}  ::  {diagnostic}")
         note = (f"acceptance FAILED ({len(failed)}/{len(checks)}): "
                 + " | ".join(bits))
         try:
@@ -314,8 +330,8 @@ def check_result(ledger: TaskLedger, task_id: str,
     # auditable instead of silent.
     if diverges:
         asserted = "goal_met=true" if claim.get("goal_met") else "goal_met=false"
-        note = (f"claim/verdict DIVERGENCE (worker asserted {asserted}, "
-                f"parent measured passed={all_pass}): " + note)
+        note = (f"claim/verdict DIVERGENCE: {note} "
+                f"(worker asserted {asserted}, parent measured passed={all_pass})")
 
     return Verdict(
         task_id=task_id, status=status, passed=all_pass, pending=False,
@@ -406,6 +422,12 @@ class PollTasksTool(Tool):
                     "or take ONE bounded `sleep <=30s`.")
         head = ("PASSED" if v.passed else "FAILED")
         body = [f"task {task_id}: {head} (status={v.status})", f"note: {v.note}"]
+        if v.status == REJECTED:
+            body.append(
+                "resume_child keeps the original output_ptr and acceptance checks. "
+                "If the checks themselves are wrong, recheck the existing evidence "
+                "and use a new contract for any changed work."
+            )
         if v.claim is not None:
             claimed = v.claim.get("goal_met")
             body.append(f"worker claim: goal_met={claimed}")
@@ -419,7 +441,7 @@ class PollTasksTool(Tool):
             body.append(f"  [{mark}] ({why}) {ck.check}")
             if not ck.passed and ck.stdout_tail:
                 body.append("      stdout_tail: "
-                            + ck.stdout_tail.strip().replace("\n", " ")[:500])
+                            + _tail(ck.stdout_tail.strip().replace("\n", " "), 500))
         return "\n".join(body)
 
     def _do_result(self, task_id: str) -> str:

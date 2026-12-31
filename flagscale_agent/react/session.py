@@ -245,7 +245,9 @@ def get_session_lock_holder(session_dir: str) -> Optional[dict]:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return _read_lock_owner(session_dir)
+            # The holder can still be writing its diagnostic header. Only an
+            # acquired lock proves that the previous writer has released it.
+            return _read_lock_owner(session_dir) or {}
         fcntl.flock(fd, fcntl.LOCK_UN)
         return None
     finally:
